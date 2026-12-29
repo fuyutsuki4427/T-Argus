@@ -6,6 +6,7 @@ import { scanNotifications } from './eping.js'
 import { cellarFile, euQuery, roots } from './eu.js'
 import { clean, html, pdf, lines } from './content.js'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { fetchSource } from './source-network.js'
 
 const eec = 'https://eec.eaeunion.org/comission/department/deptexreg/tr/bezopSH.php'
 const iso =
@@ -66,34 +67,28 @@ export const sources = {
     ]),
   ),
 }
-async function readChannel(url, headers = {}) {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'T-Argus/0.2 (agricultural research reader)', ...headers },
-    redirect: 'error',
-    signal: AbortSignal.timeout(25000),
-  })
-  if (res.status !== 200) {
-    await res.body?.cancel()
-    throw Error('HTTP ' + res.status + ' · ' + new URL(url).host)
-  }
-  const parts = []
-  for await (const c of bounded(res, 3000000)) parts.push(c)
-  return Buffer.concat(parts)
+function readChannel(url, headers = {}) {
+  return request(url, { 'User-Agent': 'T-Argus/0.2 (agricultural research reader)', ...headers }, 45000, 3000000)
 }
 
-async function response(url, headers = {}, ms = 45000) {
+async function request(url, headers, ms, maxBytes) {
   for (let i = 0; i < 2; i++) {
     try {
-      const res = await fetch(url, { redirect: 'error', headers, signal: AbortSignal.timeout(ms) })
-      if (res.ok && res.status === 200) return res
-      await res.body?.cancel()
-      if (res.status >= 500 && !i) {
-        await sleep(1600)
-        continue
+      const res = await fetchSource(url, { headers, signal: AbortSignal.timeout(ms) })
+      if (res.status !== 200) {
+        await res.body?.cancel()
+        if (res.status >= 500 && !i) {
+          await sleep(1600)
+          continue
+        }
+        throw Error('HTTP ' + res.status + ' · ' + new URL(url).host)
       }
-      throw Error('HTTP ' + res.status + ' · ' + new URL(url).host)
+      if (!maxBytes) return res // ISO's full dataset is processed as a stream.
+      const parts = []
+      for await (const chunk of bounded(res, maxBytes)) parts.push(chunk)
+      return Buffer.concat(parts)
     } catch (e) {
-      if (i || e.message.startsWith('HTTP')) {
+      if (i || e.message.startsWith('HTTP') || e instanceof RangeError) {
         if (e.message === 'fetch failed')
           throw Error(new URL(url).host + ' · ' + (e.cause?.code || '连接失败或发生重定向'))
         throw e
@@ -106,14 +101,13 @@ async function* bounded(res, max) {
   let length = 0
   for await (const chunk of res.body) {
     length += chunk.length
-    if (length > max) throw Error('文档超出下载限制')
+    if (length > max) throw RangeError('文档超出下载限制')
     yield chunk
   }
 }
-export async function download(url, headers) {
-  const chunks = []
-  for await (const c of bounded(await response(url, headers), 24000000)) chunks.push(c)
-  return Buffer.concat(chunks)
+export function download(url, headers) {
+  const file = /(?:\.pdf|\/DOC_1)$/i.test(new URL(url).pathname)
+  return request(url, headers, file ? 180000 : 45000, 24000000)
 }
 
 const labels = {
@@ -285,7 +279,7 @@ async function standards({ save }) {
   const decoder = new TextDecoder()
   let rest = '',
     matches = []
-  for await (const chunk of bounded(await response(iso, {}, 150000), 240000000)) {
+  for await (const chunk of bounded(await request(iso, {}, 150000), 240000000)) {
     const rows = (rest + decoder.decode(chunk, { stream: true })).split('\n')
     rest = rows.pop()
     for (const line of rows)

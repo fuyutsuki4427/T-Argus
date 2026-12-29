@@ -3,10 +3,14 @@ services:
     build: .
     restart: unless-stopped
     init: true
+    cpus: 0.75
+    mem_limit: 768m
+    pids_limit: 128
     env_file: .env
     environment:
       HOST: 0.0.0.0
       PORT: 4317
+      PUBLIC_SOURCES_ONLY: ${PUBLIC_SOURCES_ONLY:-1}
       ARGUS_PASSWORD: ${ARGUS_PASSWORD:?Set ARGUS_PASSWORD in .env}
     ports:
       - "127.0.0.1:4317:4317"

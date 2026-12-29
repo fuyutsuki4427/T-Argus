@@ -82,6 +82,8 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   const post = (body, h = headers) =>
     fetch(url + 'action', { method: 'POST', headers: h, body: JSON.stringify(body) })
   assert.equal((await fetch(url + 'state')).status, 401)
+  assert.equal((await fetch(url + 'health')).status, 401)
+  assert.deepEqual(await (await fetch(url + 'health', { headers })).json(), { ok: true })
   assert.equal((await fetch(url + 'evidence-raw/1')).status, 401)
   const first = await fetch(url + 'state', { headers })
   const cached = { ...headers, 'If-None-Match': first.headers.get('etag') }

@@ -3,6 +3,47 @@ import assert from 'node:assert/strict'
 import { catalogue, scanCatalogues } from '../src/catalogue.js'
 import { scanNotifications } from '../src/eping.js'
 import { codeEdition } from '../src/oecd.js'
+import { promisify } from 'node:util'
+import { download } from '../src/sources.js'
+import { fetchSource, publicLookup } from '../src/source-network.js'
+
+test('云端采集在连接时拦截内网、回环和云元数据，拒绝直接 IP 地址', async (t) => {
+  const lookup = promisify(publicLookup)
+  for (const host of ['127.0.0.1', '10.0.0.1', '172.29.43.1', '169.254.169.254', '100.100.100.200'])
+    await assert.rejects(lookup(host, { all: true }), /公网/)
+  const old = process.env.PUBLIC_SOURCES_ONLY
+  t.after(() => {
+    if (old === undefined) delete process.env.PUBLIC_SOURCES_ONLY
+    else process.env.PUBLIC_SOURCES_ONLY = old
+  })
+  process.env.PUBLIC_SOURCES_ONLY = '1'
+  t.mock.method(globalThis, 'fetch', (_, options) => options)
+  for (const url of ['https://[::1]/', 'https://127.1/', 'https://8.8.8.8/', 'http://example.org/'])
+    assert.throws(() => fetchSource(url), /公开 HTTPS/)
+  const options = fetchSource('https://example.org/')
+  assert.ok(options.dispatcher)
+  assert.equal(options.redirect, 'error')
+})
+
+test('官方文件长超时覆盖完整正文，中途断流时丢弃残片后整份重试', async (t) => {
+  const times = []
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    times.push(ms)
+    return new AbortController().signal
+  })
+  t.mock.method(globalThis, 'fetch', async () => {
+    const partial = times.length === 1
+    async function* body() {
+      yield Buffer.from(partial ? 'partial' : 'full')
+      if (partial) throw Error('stream interrupted')
+    }
+    return { status: 200, body: body() }
+  })
+  assert.equal((await download('https://example.org/notice.PDF')).toString(), 'full')
+  await download('https://example.org/a/DOC_1')
+  await download('https://example.org/index')
+  assert.deepEqual(times, [180000, 180000, 180000, 45000])
+})
 
 test('OECD 拒绝错号、缺年份和非规则 PDF', () => {
   assert.equal(codeEdition('10', 'Code 10 – February 2026'), '2026')

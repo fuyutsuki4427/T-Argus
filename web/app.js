@@ -248,7 +248,9 @@ function analysisText(d, ai) {
   const legacy = d.tracking && !ai.timing
   return (
     (stale || legacy
-      ? '<p class="warn">报告生成后证据或分析模板已更新。点击「分析本版」可重新核对。</p>'
+      ? '<p class="warn">报告生成后证据或分析模板已更新。' +
+        (state.ai.model ? '点击「分析本版」可重新核对。' : '请结合最新官方文件复核。') +
+        '</p>'
       : '') +
     Object.entries(fields)
       .filter(([key]) => ai[key])
@@ -346,7 +348,7 @@ function render() {
     <small>仅作线索 · 不能据此判断合规或量产性能</small></div>
     ${d.intel.peers.length ? '<h3>相似报道 · 可能为转载</h3>' + d.intel.peers.map(linked).join('') : ''}`
         : '') +
-      `<div class="row"><b>AI 分析</b>${badge(job?.status || '未分析')}<button class="primary" id="ai" ${d.localOnly || !state.ai.model || ['等待', '处理中'].includes(job?.status) ? 'disabled' : ''}>分析本版</button></div>
+      `<div class="row"><b>AI 分析</b>${badge(job?.status || (ai ? '历史报告' : '未分析'))}<button class="primary" id="ai" ${d.localOnly || !state.ai.model || ['等待', '处理中'].includes(job?.status) ? 'disabled' : ''}>分析本版</button></div>
     <p>${!state.ai.model ? '配置 AI API 后可生成新报告。' : esc(job?.detail)}</p>
     ${ai ? '<p>' + esc(d.report.model) + ' · ' + date(d.report.created) + '</p>' + analysisText(d, ai) : ''}
     <h3>${d.intel ? '研发核查建议' : '关键词核查建议'} · ${!d.intel && d.changes?.length ? '差异行' : '当前文本'}</h3>

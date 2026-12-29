@@ -8,11 +8,11 @@ import { stats } from './agent.js'
 import { createRunner } from './runner.js'
 import { hash } from './content.js'
 import { timing } from './timeline.js'
+import { password } from './password.js'
 
 const host = process.env.HOST || '127.0.0.1',
   port = Number(process.env.PORT || 4317)
-const password = process.env.ARGUS_PASSWORD
-if (host !== '127.0.0.1' && (!password || password.length < 16))
+if ((host !== '127.0.0.1' || process.env.ARGUS_PASSWORD_FILE) && (!password || password.length < 16))
   throw Error('非本机监听必须设置至少 16 位 ARGUS_PASSWORD')
 const hosts = new Set(
   ['localhost:' + port, '127.0.0.1:' + port, process.env.PUBLIC_HOST].filter(Boolean),
@@ -99,6 +99,10 @@ async function handle(req, res) {
   }
   const url = req.url
   if (req.method === 'GET') {
+    if (url === '/api/health') {
+      const ok = !!one('SELECT 1 FROM feed LIMIT 1')
+      return send(ok ? 200 : 503, { ok })
+    }
     if (url === '/favicon.ico') {
       res.writeHead(204)
       return res.end()
