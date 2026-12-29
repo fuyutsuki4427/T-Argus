@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>T-Argus · 海外农机法规与行业情报</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg
+          viewBox="0 0 44 44"
+          width="37"
+          height="37"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.6"
+          aria-hidden="true"
+        >
+          <path d="M3 22Q22 -4 41 22Q22 48 3 22Z" />
+          <circle cx="22" cy="22" r="8" />
+          <path d="M22 22 38 6M11 8a18 18 0 0 1 15-3M33 36a18 18 0 0 1-15 3" stroke="#6ce5bd" /></svg
+        >T-Argus
+      </div>
+      <nav>
+        <button data-page="docs">法规追踪</button><button data-page="intel">行业情报</button
+        ><button data-page="explore">来源发现</button><button data-page="feeds">信息源</button
+        ><button data-page="log">运行记录</button>
+      </nav>
+      <div class="health" id="health"></div>
+    </header>
+    <main>
+      <div class="intro">
+        <div>
+          <small>TRACTOR REGULATION &amp; INDUSTRY INTELLIGENCE</small>
+          <h1 id="heading">海外拖拉机法规追踪</h1>
+        </div>
+        <button id="scan" class="primary">↻　立即巡检</button>
+      </div>
+      <div id="summary"></div>
+      <section id="desk">
+        <aside>
+          <div class="filters">
+            <input
+              id="query"
+              type="search"
+              placeholder="搜索法规编号、标题或关联编号"
+              aria-label="搜索法规"
+            />
+            <div class="pair">
+              <select id="source" aria-label="来源">
+                <option value="">全部来源</option></select
+              ><select id="scope" aria-label="筛选">
+                <option value="">全部记录</option>
+                <option value="todo">待复核更新</option>
+                <option value="delta">有历史版本</option>
+                <option value="reviewed">已复核</option>
+              </select>
+            </div>
+          </div>
+          <div id="list"></div>
+        </aside>
+        <article id="detail"><p>正在读取档案…</p></article>
+      </section>
+      <section id="other" hidden></section>
+      <footer>仅供工程筛查，适用性与生效要求请复核正式文件。　<span id="model"></span></footer>
+    </main>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

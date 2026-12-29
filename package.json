@@ -1,0 +1,22 @@
+{
+  "name": "t-argus",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.14"
+  },
+  "scripts": {
+    "start": "node --use-env-proxy --env-file-if-exists=.env src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-schema": "1.12.0",
+    "@rowanmanning/feed-parser": "2.1.5",
+    "diff": "10.0.1",
+    "parse5": "8.1.1",
+    "unpdf": "3.1.1"
+  }
+}

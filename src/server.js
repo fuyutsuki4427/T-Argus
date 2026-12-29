@@ -1,0 +1,190 @@
+import { discovery } from './intel.js'
+import { createServer } from 'node:http'
+import { readFileSync } from 'node:fs'
+import { timingSafeEqual } from 'node:crypto'
+import { openStore } from './store.js'
+import { sources } from './sources.js'
+import { stats } from './agent.js'
+import { createRunner } from './runner.js'
+import { hash } from './content.js'
+
+const host = process.env.HOST || '127.0.0.1',
+  port = Number(process.env.PORT || 4317)
+const password = process.env.ARGUS_PASSWORD
+if (host !== '127.0.0.1' && (!password || password.length < 16))
+  throw Error('非本机监听必须设置至少 16 位 ARGUS_PASSWORD')
+const hosts = new Set(
+  ['localhost:' + port, '127.0.0.1:' + port, process.env.PUBLIC_HOST].filter(Boolean),
+)
+const assets = new Map(
+  [
+    ['/', 'index.html'],
+    ['/app.js', 'app.js'],
+    ['/style.css', 'style.css'],
+  ].map(([url, path], i) => [
+    url,
+    {
+      data: readFileSync(new URL('../web/' + path, import.meta.url)),
+      type: ['text/html', 'text/javascript', 'text/css'][i],
+    },
+  ]),
+)
+const store = openStore(process.env.DATA_DIR || 'data')
+const { all, one, exec } = store
+const runner = createRunner(store)
+const started = Date.now()
+
+function state() {
+  return {
+    explore: discovery(store),
+    feeds: all('SELECT * FROM feed')
+      .filter((f) => Object.hasOwn(sources, f.source))
+      .map((f) => ({ ...f, ...sources[f.source] })),
+    docs: all(`SELECT id,source,ref,title,kind,date,captured,ext,prev,event,reviewed,bases,pending,
+      i.score,i.category,i.cluster,i.tags,
+      EXISTS(SELECT 1 FROM analysis WHERE vid=version.id) AS analyzed
+      FROM version LEFT JOIN intel i ON i.vid=version.id ORDER BY (event!='建档') DESC, CASE WHEN event='建档' THEN date ELSE captured END DESC,id DESC`),
+    runs: all('SELECT * FROM run ORDER BY id DESC LIMIT 100'),
+    jobs: all(
+      'SELECT job.*,ref FROM job JOIN version ON version.id=job.vid ORDER BY job.id DESC LIMIT 100',
+    ),
+    busy: runner.busy,
+    interval: runner.interval,
+    ai: stats(store),
+    webhook: !!process.env.WEBHOOK_URL,
+  }
+}
+function background(promise) {
+  promise.catch((e) => console.error('后台任务出错', e.name))
+}
+async function handle(req, res) {
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Referrer-Policy', 'no-referrer')
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+  )
+  function send(status, data) {
+    res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8' })
+    res.end(JSON.stringify(data))
+  }
+  if (!hosts.has(req.headers.host)) return send(403, 'Host 不在允许列表')
+  if (password) {
+    const actual = hash(req.headers.authorization || '')
+    const expected = hash('Basic ' + Buffer.from('argus:' + password).toString('base64'))
+    if (!timingSafeEqual(Buffer.from(actual), Buffer.from(expected))) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="T-Argus", charset="UTF-8"')
+      return send(401, '需要登录')
+    }
+  }
+  const url = req.url
+  if (req.method === 'GET') {
+    if (url === '/favicon.ico') {
+      res.writeHead(204)
+      return res.end()
+    }
+    if (assets.has(url)) {
+      const { type, data } = assets.get(url)
+      res.writeHead(200, { 'Content-Type': type + ';charset=utf-8' })
+      return res.end(data)
+    }
+    if (url === '/api/state') {
+      const tag =
+        '"' +
+        started +
+        '-' +
+        new Date().toISOString().slice(0, 10) +
+        '-' +
+        one('SELECT total_changes() n').n +
+        '"'
+      res.setHeader('ETag', tag)
+      if (req.headers['if-none-match'] === tag) {
+        res.writeHead(304)
+        return res.end()
+      }
+      return send(200, state())
+    }
+    const match = url.match(/^\/api\/(version|raw)\/(\d+)$/)
+    if (match) {
+      const id = Number(match[2])
+      if (match[1] === 'version') {
+        const doc = store.detail(id)
+        return send(doc ? 200 : 404, doc || '无此版本')
+      }
+      const row = one(
+        'SELECT bytes,sha,ext FROM version JOIN blob ON blob.hash=version.sha WHERE id=?',
+        id,
+      )
+      if (!row) return send(404, '快照不存在')
+      if (hash(row.bytes) !== row.sha) return send(500, '快照校验失败')
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="argus-' + id + '.' + row.ext + '"',
+      })
+      return res.end(row.bytes)
+    }
+  }
+  if (req.method === 'POST' && url === '/api/action') {
+    if (
+      req.headers['x-argus'] !== '1' ||
+      req.headers['content-type'] !== 'application/json' ||
+      (req.headers.origin &&
+        !['http://' + req.headers.host, 'https://' + req.headers.host].includes(req.headers.origin))
+    )
+      return send(403, '请求来源不符')
+    let raw = ''
+    for await (const chunk of req) {
+      raw += chunk
+      if (raw.length > 8000) return send(413, '请求过长')
+    }
+    let action
+    try {
+      action = JSON.parse(raw)
+    } catch {
+      return send(400, '格式错误')
+    }
+    const { type, source, id, memo, enabled } = action || {}
+    if (
+      type === 'decide' &&
+      typeof action.host === 'string' &&
+      ['follow', 'ignore', ''].includes(action.decision)
+    ) {
+      if (!exec('UPDATE candidate SET decision=? WHERE host=?', action.decision, action.host).changes)
+        return send(404, '未知来源')
+    } else if (type === 'scan' && (source === 'all' || Object.hasOwn(sources, source))) {
+      if (runner.busy) return send(409, '已有采集任务执行中')
+      background(runner.tick(source))
+    } else if (type === 'toggle' && Object.hasOwn(sources, source) && typeof enabled === 'boolean') {
+      exec('UPDATE feed SET enabled=? WHERE source=?', Number(enabled), source)
+    } else if (Number.isSafeInteger(id) && one('SELECT id FROM version WHERE id=?', id)) {
+      if (type === 'review' && typeof memo === 'string' && typeof enabled === 'boolean') {
+        exec('UPDATE version SET reviewed=?,memo=? WHERE id=?', Number(enabled), memo.slice(0, 1500), id)
+      } else if (type === 'analyze' && stats(store).model) {
+        if (store.detail(id).localOnly) return send(403, '该资料仅供本地复核')
+        store.queue(id, 'AI')
+        background(runner.work())
+      } else if (
+        type === 'retry' &&
+        one("SELECT id FROM job WHERE vid=? AND kind='通知' AND status='失败'", id)
+      ) {
+        store.queue(id, '通知')
+      } else return send(400, '操作不可用')
+    } else return send(400, '参数无效')
+    return send(200, { ok: true })
+  }
+  send(404, '无此路径')
+}
+const server = createServer((req, res) =>
+  handle(req, res).catch(() => {
+    res.writeHead(500)
+    res.end()
+  }),
+)
+server.listen(port, host, () => {
+  console.log('T-Argus http://' + host + ':' + port)
+  const scan = () => background(runner.tick())
+  scan()
+  setInterval(scan, 60000)
+  setInterval(() => background(runner.work()), 5000)
+})
