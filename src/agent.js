@@ -1,6 +1,7 @@
 import { Agent } from '@earendil-works/pi-agent-core'
 import { obj, int, str, oneOf, compile, arr } from '@earendil-works/pi-schema'
-import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
+import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions'
+import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses'
 import { now } from './store.js'
 
 const versions = ['current', 'previous', ...Array.from({ length: 7 }, (_, i) => 'lead' + (i + 1))]
@@ -48,10 +49,18 @@ export function verify(report, doc, leads = {}) {
   if (!report.evidence.some((e) => e.version === 'current')) throw Error('缺少本版引文')
   return { ...report, evidence }
 }
+function resolveApi() {
+  const raw = (process.env.AI_API || 'openai-completions').trim().toLowerCase()
+  if (raw === 'openai-completions' || raw === 'completions') return 'openai-completions'
+  if (raw === 'openai-responses' || raw === 'responses') return 'openai-responses'
+  throw Error('模型协议 AI_API 仅支持 openai-completions 或 openai-responses')
+}
 export async function analyze(store, doc) {
   if (doc.localOnly) throw Error('该资料仅供本地复核')
   const { model: id } = stats(store)
   if (!id) throw Error('未配置模型')
+  const api = resolveApi()
+  const maxTokens = Math.max(256, Math.min(8192, integer(process.env.AI_MAX_TOKENS, 1200)))
   const url = new URL(process.env.AI_BASE_URL || 'https://api.openai.com/v1')
   if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
     throw Error('模型服务须使用 HTTPS')
@@ -59,14 +68,21 @@ export async function analyze(store, doc) {
     id,
     name: id,
     provider: 'argus',
-    api: 'openai-completions',
+    api,
     baseUrl: url.href.replace(/\/$/, ''),
     input: ['text'],
     reasoning: false,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 32768,
-    maxTokens: 1200,
-    compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false },
+    maxTokens,
+    compat:
+      api === 'openai-responses'
+        ? {
+            supportsDeveloperRole: false,
+            promptCacheKeyMode: 'disabled',
+            supportsLongCacheRetention: false,
+          }
+        : { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false },
   }
   const docs = { current: doc.body.split('\n'), previous: doc.prior?.body.split('\n') || [] }
   const leads = {}
@@ -127,10 +143,11 @@ export async function analyze(store, doc) {
       const { calls, limit } = stats(store)
       if (calls >= limit) throw Error('今日调用额度已用完')
       receipt = store.exec('INSERT INTO usage(created,vid) VALUES (?,?)', now(), doc.id).lastInsertRowid
-      return streamSimple(m, ctx, {
+      const streamFn = api === 'openai-responses' ? streamResponses : streamCompletions
+      return streamFn(m, ctx, {
         ...opts,
         apiKey: process.env.AI_API_KEY,
-        maxTokens: 1200,
+        maxTokens,
         timeoutMs: 45000,
         maxRetries: 0,
       })
@@ -181,6 +198,10 @@ export async function analyze(store, doc) {
       }),
     )
     const last = agent.state.messages.at(-1)
+    if (last?.role === 'assistant' && last.stopReason === 'error' && last.errorMessage)
+      throw Error('模型请求失败：' + last.errorMessage.replace(/\s+/g, ' ').slice(0, 180))
+    if (last?.role === 'assistant' && last.stopReason === 'length')
+      throw Error('模型输出达到上限被截断，可调高 AI_MAX_TOKENS')
     if (last?.role !== 'assistant' || last.stopReason !== 'stop' || !reads)
       throw Error('模型请求失败或未读取原文，请核对 API 与工具调用能力')
     const raw = last.content
@@ -188,6 +209,7 @@ export async function analyze(store, doc) {
       .map((c) => c.text)
       .join('')
       .trim()
+      .replace(/^<think>[\s\S]*?<\/think>\s*/i, '')
       .replace(/^```(?:json)?\s*|\s*```$/gi, '')
     let report
     try {

@@ -177,6 +177,15 @@ test('真实 Pi Loop 对接本地 SSE 服务，调用 read、校验报告并限�
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   t.after(() => server.close())
+  const keys = ['AI_API', 'AI_API_KEY', 'AI_BASE_URL', 'AI_MODEL', 'AI_CALLS_PER_DAY']
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+  t.after(() => {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k]
+      else process.env[k] = prev[k]
+    }
+  })
+  delete process.env.AI_API
   Object.assign(process.env, {
     AI_API_KEY: 'local',
     AI_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/v1',
@@ -186,5 +195,79 @@ test('真实 Pi Loop 对接本地 SSE 服务，调用 read、校验报告并限�
   assert.deepEqual(await analyze(s, s.detail(vid)), report)
   assert.equal(stats(s).tokens, 100)
   await assert.rejects(analyze(s, s.detail(vid)))
+  assert.equal(stats(s).calls, 2)
+})
+test('Pi Loop 支持 OpenAI Responses 协议（/v1/responses）工具调用与引文校验', async (t) => {
+  const s = database(t),
+    vid = s.save('EU', sample('Tractor test standard'), true)
+  const server = createServer(async (req, res) => {
+    assert.equal(req.url, '/v1/responses')
+    let raw = ''
+    for await (const c of req) raw += c
+    const body = JSON.parse(raw)
+    assert.equal(body.tools[0].name, 'read')
+    const second = body.input.some(
+      (m) => m.type === 'function_call_output' && String(m.output).includes('Tractor test'),
+    )
+    const ev = (type, payload) => 'event: ' + type + '\ndata: ' + JSON.stringify({ type, ...payload }) + '\n\n'
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (!second) {
+      const args = JSON.stringify({ version: 'current', start: 1, keyword: '' })
+      const item = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'read', arguments: '' }
+      res.end(
+        ev('response.created', { response: { id: 'resp_1', status: 'in_progress' } }) +
+          ev('response.output_item.added', { output_index: 0, item }) +
+          ev('response.function_call_arguments.delta', { output_index: 0, delta: args }) +
+          ev('response.output_item.done', { output_index: 0, item: { ...item, arguments: args } }) +
+          ev('response.completed', {
+            response: {
+              id: 'resp_1',
+              status: 'completed',
+              output: [{ ...item, arguments: args }],
+              usage: { input_tokens: 45, output_tokens: 15, total_tokens: 60 },
+            },
+          }),
+      )
+    } else {
+      const text = JSON.stringify(report)
+      const item = { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [] }
+      res.end(
+        ev('response.created', { response: { id: 'resp_2', status: 'in_progress' } }) +
+          ev('response.output_item.added', { output_index: 0, item }) +
+          ev('response.output_text.delta', { output_index: 0, delta: text }) +
+          ev('response.output_item.done', {
+            output_index: 0,
+            item: { ...item, content: [{ type: 'output_text', text }] },
+          }) +
+          ev('response.completed', {
+            response: {
+              id: 'resp_2',
+              status: 'completed',
+              output: [{ ...item, content: [{ type: 'output_text', text }] }],
+              usage: { input_tokens: 60, output_tokens: 20, total_tokens: 80 },
+            },
+          }),
+      )
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const keys = ['AI_API', 'AI_API_KEY', 'AI_BASE_URL', 'AI_MODEL', 'AI_CALLS_PER_DAY']
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+  t.after(() => {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k]
+      else process.env[k] = prev[k]
+    }
+  })
+  Object.assign(process.env, {
+    AI_API: 'openai-responses',
+    AI_API_KEY: 'local',
+    AI_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/v1',
+    AI_MODEL: 'gpt-5.4',
+    AI_CALLS_PER_DAY: '5',
+  })
+  assert.deepEqual(await analyze(s, s.detail(vid)), report)
+  assert.equal(stats(s).tokens, 140)
   assert.equal(stats(s).calls, 2)
 })
