@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { request } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -61,6 +62,8 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
       PORT: String(port),
       DATA_DIR: dir,
       ARGUS_PASSWORD: pw,
+      HTTPS_HOST: 'app.example.org',
+      HTTPS_PROXY_IP: '127.0.0.1',
       AI_API_KEY: '',
       WEBHOOK_URL: '',
     },
@@ -81,6 +84,23 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   }
   const post = (body, h = headers) =>
     fetch(url + 'action', { method: 'POST', headers: h, body: JSON.stringify(body) })
+  const external = (extra) =>
+    new Promise((resolve, reject) => {
+      const req = request(url + 'action', {
+        method: 'POST',
+        headers: { ...headers, Host: 'app.example.org', ...extra },
+      }, (res) => {
+        res.resume()
+        resolve(res.statusCode)
+      })
+      req.on('error', reject)
+      req.end(JSON.stringify({ type: 'toggle', source: 'EU', enabled: false }))
+    })
+  const client = { 'X-Argus-Client': '192.0.2.1' }
+  assert.equal(await external({ Origin: 'https://app.example.org' }), 403)
+  assert.equal(await external(client), 403)
+  assert.equal(await external({ ...client, Origin: 'http://app.example.org' }), 403)
+  assert.equal(await external({ ...client, Origin: 'https://app.example.org' }), 200)
   assert.equal((await fetch(url + 'state')).status, 401)
   assert.equal((await fetch(url + 'health')).status, 401)
   assert.deepEqual(await (await fetch(url + 'health', { headers })).json(), { ok: true })

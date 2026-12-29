@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { sources } from './sources.js'
 import { hash, compare, hints } from './content.js'
 import { trackingSchema, registerTracking, backfill, regulationInfo } from './tracking.js'
+import { configuredModel } from './relay.js'
 
 export const now = () => new Date().toISOString()
 const localOnly = (source, key) => source === 'OECD' && key === 'amendments'
@@ -87,7 +88,7 @@ export function openStore(dir) {
       const intel = sources[source]?.intel
       const eligible = !intel || indexStory({ all, one, exec }, id, source, d)
       if (!baseline && eligible) {
-        if (process.env.AI_API_KEY && process.env.AI_MODEL && !d.pending && !localOnly(source, d.key))
+        if (configuredModel() && !d.pending && !localOnly(source, d.key))
           queue(id, 'AI')
         if (process.env.WEBHOOK_URL) queue(id, '通知')
       }

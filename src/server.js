@@ -9,14 +9,31 @@ import { createRunner } from './runner.js'
 import { hash } from './content.js'
 import { timing } from './timeline.js'
 import { password } from './password.js'
+import { relayOnline } from './relay.js'
 
 const host = process.env.HOST || '127.0.0.1',
   port = Number(process.env.PORT || 4317)
-if ((host !== '127.0.0.1' || process.env.ARGUS_PASSWORD_FILE) && (!password || password.length < 16))
+const httpsHost = process.env.HTTPS_HOST
+if ((host !== '127.0.0.1' || process.env.ARGUS_PASSWORD_FILE || httpsHost) && (!password || password.length < 16))
   throw Error('非本机监听必须设置至少 16 位 ARGUS_PASSWORD')
+if (httpsHost && !process.env.HTTPS_PROXY_IP) throw Error('HTTPS_HOST 需要指定受信任的 HTTPS_PROXY_IP')
 const hosts = new Set(
   ['localhost:' + port, '127.0.0.1:' + port, process.env.PUBLIC_HOST].filter(Boolean),
 )
+const failures = new Map()
+function rateLimited(client, invalid) {
+  const now = Date.now()
+  const current = failures.get(client)
+  if (current?.until > now && current.count >= 6) return true
+  if (!invalid) return false
+  if (current?.until > now) {
+    current.count++
+  } else {
+    if (failures.size >= 4096) failures.delete(failures.keys().next().value)
+    failures.set(client, { count: 1, until: now + 600000 })
+  }
+  return false
+}
 const assets = new Map(
   [
     ['/', 'index.html'],
@@ -79,6 +96,7 @@ function background(promise) {
 async function handle(req, res) {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   res.setHeader('Referrer-Policy', 'no-referrer')
   res.setHeader(
     'Content-Security-Policy',
@@ -88,11 +106,16 @@ async function handle(req, res) {
     res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8' })
     res.end(JSON.stringify(data))
   }
-  if (!hosts.has(req.headers.host)) return send(403, 'Host 不在允许列表')
+  const external = httpsHost && (req.headers.host === httpsHost || req.headers.host === httpsHost + ':443')
+  const proxied = httpsHost && req.socket.remoteAddress === process.env.HTTPS_PROXY_IP && req.headers['x-argus-client']
+  if (external ? !proxied : proxied || !hosts.has(req.headers.host)) return send(403, '访问入口不符')
   if (password) {
     const actual = hash(req.headers.authorization || '')
     const expected = hash('Basic ' + Buffer.from('argus:' + password).toString('base64'))
-    if (!timingSafeEqual(Buffer.from(actual), Buffer.from(expected))) {
+    const valid = timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+    if (external && rateLimited(req.headers['x-argus-client'], !valid && !!req.headers.authorization))
+      return send(429, '登录尝试过多，请稍后重试')
+    if (!valid) {
       res.setHeader('WWW-Authenticate', 'Basic realm="T-Argus", charset="UTF-8"')
       return send(401, '需要登录')
     }
@@ -120,6 +143,7 @@ async function handle(req, res) {
         new Date().toISOString().slice(0, 10) +
         '-' +
         one('SELECT total_changes() n').n +
+        '-' + String(relayOnline()) +
         '"'
       res.setHeader('ETag', tag)
       if (req.headers['if-none-match'] === tag) {
@@ -155,8 +179,10 @@ async function handle(req, res) {
     if (
       req.headers['x-argus'] !== '1' ||
       req.headers['content-type'] !== 'application/json' ||
-      (req.headers.origin &&
-        !['http://' + req.headers.host, 'https://' + req.headers.host].includes(req.headers.origin))
+      (external
+        ? req.headers.origin !== 'https://' + httpsHost
+        : req.headers.origin &&
+          !['http://' + req.headers.host, 'https://' + req.headers.host].includes(req.headers.origin))
     )
       return send(403, '请求来源不符')
     let raw = ''

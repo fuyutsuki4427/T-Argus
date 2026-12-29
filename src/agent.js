@@ -4,6 +4,7 @@ import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/ope
 import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses'
 import { now } from './store.js'
 import { readLines, fileIndex, evidencePage } from './reading.js'
+import { configuredModel, modelTransport, relayOnline } from './relay.js'
 
 const field = str({ minLength: 1, maxLength: 1200 })
 const schema = compile(
@@ -35,7 +36,8 @@ export function stats(store) {
   return {
     ...daily,
     limit: integer(process.env.AI_CALLS_PER_DAY, 20),
-    model: (process.env.AI_API_KEY && process.env.AI_MODEL) || '',
+    model: configuredModel(),
+    relayOnline: relayOnline(),
   }
 }
 export function verify(report, doc, leads = {}) {
@@ -88,7 +90,9 @@ export async function analyze(store, doc) {
     256,
     Math.min(8192, integer(process.env.AI_MAX_TOKENS?.trim() || undefined, defaultTokens)),
   )
-  const url = new URL(process.env.AI_BASE_URL || 'https://api.openai.com/v1')
+  const url = new URL(
+    process.env.AI_RELAY_DIR ? 'http://127.0.0.1/v1' : process.env.AI_BASE_URL || 'https://api.openai.com/v1',
+  )
   if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
     throw Error('模型服务须使用 HTTPS')
   const model = {
@@ -196,11 +200,12 @@ export async function analyze(store, doc) {
       if (JSON.stringify(ctx).length > (doc.intel ? 26000 : 54000)) throw Error('达到单份分析上下文上限')
       const { calls, limit } = stats(store)
       if (calls >= limit) throw Error('今日调用额度已用完')
+      const transport = modelTransport()
       receipt = store.exec('INSERT INTO usage(created,vid) VALUES (?,?)', now(), doc.id).lastInsertRowid
       const streamFn = api === 'openai-responses' ? streamResponses : streamCompletions
       return streamFn(m, ctx, {
         ...opts,
-        apiKey: process.env.AI_API_KEY,
+        ...transport,
         maxTokens,
         ...(reasoning ? { reasoning } : {}),
         timeoutMs: files.length ? 90000 : 45000,

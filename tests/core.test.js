@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
@@ -66,6 +66,37 @@ test('OECD 修订说明不进入自动分析，也不能手动外发', async (t)
   assert.equal(s.detail(id).localOnly, true)
   assert.equal(s.all("select * from job where kind='AI'").length, 0)
   await assert.rejects(analyze(s, s.detail(id)), /本地复核/)
+})
+test('Magpie 离线和心跳过期时保留队列与次数，状态仅显示连接情况', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'argus-relay-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const s = database(t)
+  for (const key of ['AI_RELAY_DIR', 'AI_MODEL', 'AI_API_KEY', 'WEBHOOK_URL']) {
+    const previous = process.env[key]
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+  Object.assign(process.env, { AI_RELAY_DIR: dir, AI_MODEL: 'test', AI_API_KEY: '', WEBHOOK_URL: '' })
+  s.save('EU', sample('Tractor test'))
+  const runner = createRunner(s)
+  assert.equal(stats(s).relayOnline, false)
+  await runner.work()
+  const session = { id: 'e'.repeat(32), token: 'a'.repeat(64), model: 'test' }
+  function heartbeat(expires) {
+    writeFileSync(join(dir, 'session.json'), JSON.stringify({ ...session, expires }))
+  }
+  heartbeat(Date.now() + 40000)
+  assert.equal(stats(s).relayOnline, true)
+  assert.ok(!JSON.stringify(stats(s)).includes(session.token))
+  heartbeat(Date.now() - 1)
+  await runner.work()
+  assert.equal(stats(s).relayOnline, false)
+  const job = s.one("SELECT * FROM job WHERE kind='AI'")
+  assert.equal(job.status, '等待')
+  assert.equal(job.tries, 0)
+  assert.equal(stats(s).calls, 0)
 })
 test('脚注重排保留差异，数字限值不被隐藏', () => {
   const changes = compare('Article 7\nSpeed 40 ( 2 )\nLimit 9', 'Article 7\nSpeed 40 ( 3 )\nLimit 8')

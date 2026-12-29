@@ -350,6 +350,7 @@ function render() {
         : '') +
       `<div class="row"><b>AI 分析</b>${badge(job?.status || (ai ? '历史报告' : '未分析'))}<button class="primary" id="ai" ${d.localOnly || !state.ai.model || ['等待', '处理中'].includes(job?.status) ? 'disabled' : ''}>分析本版</button></div>
     <p>${!state.ai.model ? '配置 AI API 后可生成新报告。' : esc(job?.detail)}</p>
+    ${state.ai.relayOnline === false ? '<p>Magpie 离线。任务将在电脑恢复连接后自动执行。</p>' : ''}
     ${ai ? '<p>' + esc(d.report.model) + ' · ' + date(d.report.created) + '</p>' + analysisText(d, ai) : ''}
     <h3>${d.intel ? '研发核查建议' : '关键词核查建议'} · ${!d.intel && d.changes?.length ? '差异行' : '当前文本'}</h3>
     ${d.hints.map((h) => '<button class="cite" data-line="' + h.n + '" data-old="' + Number(h.type === '-') + '"><b>' + esc(h.name) + '</b>　' + esc(h.action) + '　' + (h.type === '-' ? '前版' : '本版') + ' L' + h.n + ' ↗</button>').join('') || '<p>未命中预设关键词，请人工判断。</p>'}`
@@ -513,7 +514,8 @@ function other() {
 async function refresh() {
   const next = await api('state')
   if (state === next || JSON.stringify(state) === JSON.stringify(next)) return
-  const changed = JSON.stringify(next.jobs) !== JSON.stringify(state?.jobs)
+  const changed =
+    JSON.stringify(next.jobs) !== JSON.stringify(state?.jobs) || next.ai.relayOnline !== state?.ai.relayOnline
   const previous = state?.docs.find((d) => d.id === selected)
   const updated = next.docs.find((d) => d.id === selected)
   const tracked =
@@ -530,7 +532,8 @@ async function refresh() {
   $('#scan').disabled = !!busy
   $('#scan').textContent = busy ? busy + ' 采集中…' : '↻　立即巡检'
   $('#health').textContent = '每 ' + interval + ' 小时巡检'
-  $('#model').textContent = ai.model ? '模型 ' + ai.model : 'AI 未配置'
+  const relay = ai.relayOnline === undefined ? '' : ai.relayOnline ? 'Magpie 在线 · ' : 'Magpie 离线 · '
+  $('#model').textContent = ai.model ? relay + '模型 ' + ai.model : 'AI 未配置'
   const regs = docs.filter((d) => !d.cluster),
     stories = latestStories(docs.filter((d) => d.cluster))
   $('#summary').innerHTML = [

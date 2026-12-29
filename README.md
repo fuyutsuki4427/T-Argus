@@ -54,7 +54,8 @@ if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -D
 | SEARCH_PER_DAY | UTC 日默认 2 次，最大 12。WEB、NEWS 共用，0 停用这两项的请求。失败与手动执行也计入。直连渠道独立按巡检周期运行。 |
 | INTEL_AUTOMATION | 默认 0。设为 1 才对新发现且有日期、近 45 天、至少 65 分、非基线、每组首条的情报自动排入已配置的 AI 和通知队列。人工分析需单独点击，不受此开关限制。停用不取消已排队任务。 |
 | INTERVAL_HOURS | 默认 24 小时。失败从 15 分钟起指数退避，最长 6 小时。手动巡检跳过等待。 |
-| AI_API、AI_BASE_URL、AI_MODEL、AI_API_KEY | 需要支持流式输出和工具调用的端点。AI_API 支持 openai-completions（默认）或 openai-responses。地址填到 /v1 或供应商指定的 API 根路径。留空地址默认使用 https://api.openai.com/v1 。必须同时提供模型名和密钥才启用。 |
+| AI_API、AI_BASE_URL、AI_MODEL、AI_API_KEY | 需要支持流式输出和工具调用的端点。AI_API 支持 openai-completions（默认）或 openai-responses。地址填到 /v1 或供应商指定的 API 根路径。留空地址默认使用 https://api.openai.com/v1 。直连时同时提供模型名和密钥。 |
+| AI_RELAY_DIR | 可选。指定通过 SSH 接入 Magpie 的只读 Unix 套接字目录，由独立运维脚本提供短期 session.json 和对应套接字。配置后由本机注入模型密钥，云端仅使用专用连接。离线可排队，恢复后继续。 |
 | AI_REASONING | 可选思考强度。留空沿用服务端默认；可显式指定 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`。开启高思考强度时建议同步调高 `AI_MAX_TOKENS`。 |
 | AI_CALLS_PER_DAY、AI_MAX_TOKENS | 按 UTC 日统计，默认最多 20 次请求，包括失败和手动分析。设 0 可暂停执行。每次分析最多 5 轮（含 1 次会话内引文/格式自纠）。单轮输出上限默认 1200，含已归档官方文件时默认 4096，显式设置 AI_MAX_TOKENS 可统一指定，最高 8192。请求上限并非货币封顶，建议同时设置供应商侧消费限额。 |
 | WEBHOOK_URL | 可接收通用 JSON 的 HTTPS 地址。通知独立于 AI，发送 id、source、ref、kind、title、event、sha、url、topics。接收端按 Idempotency-Key 去重，2xx 确认。失败最多共尝试 3 次，耗尽后可在运行记录重试。不直接兼容所有聊天机器人。 |
@@ -62,6 +63,7 @@ if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -D
 | ISO_DATASET | 默认 0，读取四个 ISO 官方目录。1 使用旧版 Open Data 全量元数据，下载在本机受限。两种模式的范围和字段不同，切换可能导致批量新增或变更，建议先用独立数据目录测试。 |
 | PORT、HOST、PUBLIC_HOST、ARGUS_PASSWORD | 本机默认 4317。其他监听地址必须设置至少 16 位口令，用户名 argus。域名访问将 PUBLIC_HOST 设置为浏览器地址栏中的主机名，非标准端口一并填写。 |
 | ARGUS_PASSWORD_FILE | 可在独立部署配置中指定容器内可读的口令文件。文件设置优先，至少 16 位，启动时读取。 |
+| HTTPS_HOST、HTTPS_PROXY_IP | 可选。公网 HTTPS 入口填标准 443 端口的 IP 或域名及反向代理的固定内网 IP。代理保留原 Host、Origin、Authorization，并用真实对端 IP 覆盖 X-Argus-Client。公网操作校验同源，10 分钟内 6 次错误凭据会限流至本轮结束。 |
 | PUBLIC_SOURCES_ONLY | Compose 默认 1，采集仅允许标准端口的 HTTPS 域名，在实际连接时只选择公网 IPv4 地址。使用受信任的内网搜索服务或本地代理时可设 0。此项只作用于信息源与附件。 |
 
 模型会收到标题、时间节点、差异摘录、附件索引和按需读取的原文片段。法规可引用官方文件和按编号关联的法规档案，行业可引用按主题关联的档案。两类报告各最多关联 7 个本地版本，报告总引文上限为 5。AI 日预算由行业和法规共用，排队时法规优先。无权调用任意网址、执行命令或发送通知。复核备注不进入提示词。真实引用不保证模型推论正确，法规适用性请由负责工程师或法规人员签核。上线前核实模型供应商的数据使用条款和文件授权。

@@ -4,6 +4,7 @@ import { collectFiles } from './references.js'
 import { saveEvidence } from './tracking.js'
 import { analyze, stats } from './agent.js'
 import { now } from './store.js'
+import { relayOnline } from './relay.js'
 
 const minute = 60000
 export function createRunner(store, get = download) {
@@ -131,7 +132,7 @@ export function createRunner(store, get = download) {
       `SELECT * FROM job WHERE status='等待' AND due<=? AND (kind='通知' OR ?)
       ORDER BY kind='通知' DESC, EXISTS(SELECT 1 FROM intel WHERE vid=job.vid),id LIMIT 1`,
       Date.now(),
-      Number(ai.calls < ai.limit && !!ai.model),
+      Number(ai.calls < ai.limit && !!ai.model && ai.relayOnline !== false),
     )
     if (!job) return
     working = true
@@ -176,6 +177,10 @@ export function createRunner(store, get = download) {
       }
       exec("UPDATE job SET status='完成',detail='' WHERE id=?", job.id)
     } catch (e) {
+      if (job.kind === 'AI' && relayOnline() === false) {
+        exec("UPDATE job SET status='等待',tries=?,due=0,detail='' WHERE id=?", job.tries, job.id)
+        return
+      }
       const exhausted = job.kind === 'AI' && stats(store).calls >= stats(store).limit && job.tries < 2
       const failed = !exhausted && job.tries >= 2
       const message =
