@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { openStore } from '../src/store.js'
+import { notification } from '../src/eping.js'
+import { saveEvidence } from '../src/tracking.js'
 
 test('隔离服务验证认证、跨站保护、人工复核、原始快照与后台任务', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'argus-web-'))
@@ -22,6 +24,33 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
     bytes: Buffer.from('original'),
   }
   s.save('EU', input, true)
+  const file = 'https://members.wto.org/crnattachments/2026/TBT/TZA/test.pdf'
+  const today = new Date().toISOString().slice(0, 10)
+  const notice = {
+    id: '1',
+    documentSymbol: 'G/TBT/N/TZA/1',
+    title: 'Tractor oil',
+    distributionDate: today,
+    commentDeadlineDate: today,
+    notifiedDocumentLink: file,
+  }
+  const before = s.save('WTO', notification(notice, 'https://eping.wto.org'), true)
+  const current = s.save(
+    'WTO',
+    notification({ ...notice, title: 'Tractor oils' }, 'https://eping.wto.org'),
+    true,
+  )
+  for (const body of ['first', 'updated']) {
+    saveEvidence(s, current, {
+      url: file,
+      file,
+      name: 'test.pdf',
+      role: '附件',
+      ext: 'pdf',
+      body,
+      bytes: Buffer.from(body),
+    })
+  }
   s.db.close()
   const port = 48000 + Math.floor(Math.random() * 10000),
     pw = 'isolated-test-only'
@@ -53,6 +82,7 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   const post = (body, h = headers) =>
     fetch(url + 'action', { method: 'POST', headers: h, body: JSON.stringify(body) })
   assert.equal((await fetch(url + 'state')).status, 401)
+  assert.equal((await fetch(url + 'evidence-raw/1')).status, 401)
   const first = await fetch(url + 'state', { headers })
   const cached = { ...headers, 'If-None-Match': first.headers.get('etag') }
   assert.equal((await fetch(url + 'state', { headers: cached })).status, 304)
@@ -71,6 +101,17 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   assert.equal((await post({ type: 'analyze', id: 1 })).status, 400)
   assert.equal((await post({ type: 'toggle', source: 'EU', enabled: true })).status, 200)
   const state = await (await fetch(url + 'state', { headers })).json()
+  assert.equal(state.docs.find((d) => d.id === before).priority, undefined)
+  const noticeCard = state.docs.find((d) => d.id === current)
+  assert.equal(noticeCard.priority, '紧急')
+  assert.equal(noticeCard.fileCount, 1)
+  assert.equal(noticeCard.revised, 1)
+  const detail = await (await fetch(url + 'version/' + current, { headers })).json()
+  const latest = await (await fetch(url + 'evidence/' + detail.files[0].id, { headers })).json()
+  assert.equal(latest.body, 'updated')
+  assert.equal(latest.vid, current)
+  assert.equal(await (await fetch(url + 'evidence-raw/' + latest.prev, { headers })).text(), 'first')
+  assert.equal((await fetch(url + 'evidence/999', { headers })).status, 404)
   assert.equal(state.feeds.find((f) => f.source === 'EU').enabled, 1)
   assert.ok(!JSON.stringify(state).includes(pw))
 })

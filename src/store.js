@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { sources } from './sources.js'
 import { hash, compare, hints } from './content.js'
+import { trackingSchema, registerTracking, backfill, regulationInfo } from './tracking.js'
 
 export const now = () => new Date().toISOString()
 const localOnly = (source, key) => source === 'OECD' && key === 'amendments'
@@ -37,9 +38,11 @@ export function openStore(dir) {
     UPDATE job SET status='等待' WHERE status='处理中';
   `)
   db.exec(schema)
+  db.exec(trackingSchema)
   const all = (sql, ...args) => db.prepare(sql).all(...args)
   const one = (sql, ...args) => db.prepare(sql).get(...args)
   const exec = (sql, ...args) => db.prepare(sql).run(...args)
+  backfill({ db, all, one, exec })
   for (const s of Object.keys(sources)) exec('INSERT OR IGNORE INTO feed(source) VALUES (?)', s)
   const latest = (source, key) =>
     one(
@@ -80,6 +83,7 @@ export function openStore(dir) {
         event,
         d.pending || 0,
       ).lastInsertRowid
+      registerTracking({ exec }, id, source, d)
       const intel = sources[source]?.intel
       const eligible = !intel || indexStory({ all, one, exec }, id, source, d)
       if (!baseline && eligible) {
@@ -118,7 +122,7 @@ export function openStore(dir) {
       ...v,
       intel,
       coverage: intel ? [] : coverage({ all }, v),
-      related: intel ? related({ all }, { ...v, intel }) : [],
+      ...(intel ? { related: related({ all }, { ...v, intel }) } : regulationInfo({ all, one }, v)),
       localOnly: localOnly(v.source, v.doc),
       notificationLink:
         v.source === 'WTO'

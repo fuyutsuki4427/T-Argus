@@ -3,7 +3,7 @@ import { catalogue } from './catalogue.js'
 import { scanCodes, oecd } from './oecd.js'
 import { scanCatalogues, catalogues } from './catalogue.js'
 import { scanNotifications } from './eping.js'
-import { euQuery, roots } from './eu.js'
+import { cellarFile, euQuery, roots } from './eu.js'
 import { clean, html, pdf, lines } from './content.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -42,7 +42,7 @@ export const sources = {
   WTO: {
     name: 'WTO · ePing',
     url: 'https://eping.wto.org/en/Search',
-    scope: '公开检索 SPS/TBT 通报，含评议截止日期与原文链接，需核对农用适用性',
+    scope: 'SPS/TBT 通报、官方 PDF 附件、引用文件跟踪与评议时限',
     scan: (args) => scanNotifications({ get: download, ...args }),
   },
   SC19: {
@@ -110,7 +110,7 @@ async function* bounded(res, max) {
     yield chunk
   }
 }
-async function download(url, headers) {
+export async function download(url, headers) {
   const chunks = []
   for await (const c of bounded(await response(url, headers), 24000000)) chunks.push(c)
   return Buffer.concat(chunks)
@@ -142,11 +142,8 @@ export function euDocuments(rows) {
       url: 'https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:' + encodeURIComponent(id),
     }
     doc.bases.add(base)
-    const uri = r.item?.value
-    if (/^https?:\/\/publications\.europa\.eu\/resource\/cellar\/[0-9a-f.-]+$/i.test(uri)) {
-      const isHtml = r.format.value.includes('html')
-      doc[isHtml ? 'html' : 'pdf'] = uri.replace('http:', 'https:') + '/DOC_1'
-    }
+    const item = cellarFile(r)
+    if (item) doc[item.ext] = item.file
     docs.set(id, doc)
   }
   const result = [],

@@ -1,16 +1,71 @@
 import { plan } from './intel.js'
-import { sources } from './sources.js'
+import { sources, download } from './sources.js'
+import { collectFiles } from './references.js'
+import { saveEvidence } from './tracking.js'
 import { analyze, stats } from './agent.js'
 import { now } from './store.js'
 
 const minute = 60000
-export function createRunner(store) {
+export function createRunner(store, get = download) {
   const { one, all, exec } = store
   let busy = '',
     working = false
   const interval = Number(process.env.INTERVAL_HOURS || 24)
   if (!Number.isFinite(interval) || interval < 1 || interval > 720)
     throw Error('INTERVAL_HOURS 应在 1–720 之间')
+  const collecting = new Map()
+  async function collect(task) {
+    const { vid, plan, date, failures } = task
+    exec("UPDATE tracking SET status='处理中' WHERE vid=?", vid)
+    try {
+      const errors = await collectFiles(JSON.parse(plan), date, get, (file) => saveEvidence(store, vid, file))
+      const count = one('SELECT count(*) n FROM evidence WHERE vid=?', vid).n
+      const status = errors.length ? (count ? '部分未更新' : '获取失败') : '已归档'
+      const wait = errors.length ? Math.min(15 * 2 ** failures, 1440) : interval * 60
+      exec(
+        'UPDATE tracking SET status=?,note=?,checked=?,due=?,failures=? WHERE vid=?',
+        status,
+        errors.join(' / ').slice(0, 450),
+        now(),
+        Date.now() + wait * minute,
+        errors.length ? failures + 1 : 0,
+        vid,
+      )
+    } catch (e) {
+      exec(
+        "UPDATE tracking SET status='获取失败',note=?,due=? WHERE vid=?",
+        e.message.slice(0, 180),
+        Date.now() + 15 * minute,
+        vid,
+      )
+      throw e
+    } finally {
+      collecting.delete(vid)
+    }
+  }
+  function track(vid, force = false) {
+    if (collecting.has(vid)) return collecting.get(vid)
+    if (!vid && collecting.size) return
+    const task = one(
+      `SELECT t.*,v.date FROM tracking t JOIN version v ON t.vid=v.id
+      WHERE t.due IS NOT NULL AND (t.due<=? OR ?) AND
+      ${
+        vid
+          ? 't.vid=?'
+          : `EXISTS(SELECT 1 FROM feed WHERE source='WTO' AND enabled=1)
+        AND NOT EXISTS(SELECT 1 FROM version newer WHERE newer.source=v.source AND newer.doc=v.doc AND newer.id>v.id)`
+      }
+      ORDER BY EXISTS(SELECT 1 FROM analysis WHERE vid=t.vid) DESC,
+        t.due, v.date DESC LIMIT 1`,
+      Date.now(),
+      Number(force),
+      ...(vid ? [vid] : []),
+    )
+    if (!task) return
+    const promise = collect(task)
+    collecting.set(task.vid, promise)
+    return promise
+  }
   async function scan(source) {
     const feed = one('SELECT * FROM feed WHERE source=?', source)
     const run = exec('INSERT INTO run(source,started) VALUES (?,?)', source, now()).lastInsertRowid
@@ -82,6 +137,7 @@ export function createRunner(store) {
     working = true
     try {
       exec("UPDATE job SET status='处理中',tries=tries+1 WHERE id=?", job.id)
+      if (job.kind === 'AI') await track(job.vid)
       const doc = store.detail(job.vid)
       if (job.kind === 'AI') {
         const report = await analyze(store, doc)
@@ -90,7 +146,7 @@ export function createRunner(store) {
           doc.id,
           now(),
           ai.model,
-          JSON.stringify(report),
+          JSON.stringify(doc.tracking ? { ...report, fileIds: doc.files.map((f) => f.id) } : report),
         )
       } else {
         const url = new URL(process.env.WEBHOOK_URL)
@@ -140,6 +196,7 @@ export function createRunner(store) {
   return {
     tick,
     work,
+    track,
     interval,
     get busy() {
       return busy

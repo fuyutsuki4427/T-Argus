@@ -10,6 +10,7 @@ const date = (s) => (s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) 
 let page = 'docs',
   state,
   doc,
+  attachment,
   selected,
   tab,
   toastTimer,
@@ -101,6 +102,8 @@ function controls() {
     : {
         '': '全部记录',
         draft: 'ISO 项目阶段 10–59',
+        due: '60 天内有待办节点',
+        revised: '附件或引用有修订',
         todo: '待复核更新',
         delta: '有历史版本',
         reviewed: '已复核',
@@ -127,13 +130,16 @@ function visible() {
           recent: true,
           high: priority(d),
           draft: /^标准目录 · [1-5]\d\./.test(d.kind),
+          due: ['紧急', '优先'].includes(d.priority),
+          revised: d.revised,
           todo: pending(d),
           delta: d.prev,
           reviewed: d.reviewed,
         }[scope]) &&
       [d.ref, d.title, d.bases, d.kind, d.tags, d.category, name(d)].join(' ').toLowerCase().includes(q),
   )
-  if (!intelPage()) return filtered
+  if (!intelPage())
+    return scope === 'due' ? filtered.sort((a, b) => a.nextDate.localeCompare(b.nextDate)) : filtered
   return (scope === 'all' ? filtered : latestStories(filtered)).sort(
     (a, b) =>
       (scope === 'recent' ? 0 : b.score - a.score) || b.date.localeCompare(a.date) || b.id - a.id,
@@ -153,7 +159,8 @@ function list() {
     <button class="entry ${d.id === selected ? 'active' : ''}" data-id="${d.id}">
     <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + esc(d.kind)} <time>${esc(d.date || (d.cluster ? '日期待核' : d.captured.slice(0, 10)))}</time></div>
     <strong>${esc(name(d))}</strong>
-    <div class="row"><code>${esc(d.ref)}</code><span>${d.reviewed ? '已复核' : pending(d) ? '● ' + esc(d.event) : d.cluster ? esc(d.kind) : d.ext === 'json' ? '元数据' : d.prev ? '可对比' : '建档'}</span></div>
+    <div class="row"><code>${esc(d.ref)}</code><span>${d.reviewed ? '已复核' : pending(d) ? '● ' + esc(d.event) : d.cluster ? esc(d.kind) : d.fileCount ? d.fileCount + ' 份文件' : d.ext === 'json' ? '元数据' : d.prev ? '可对比' : '建档'}</span></div>
+    ${d.nextDate ? '<div class="due">' + priorityBadge(d.priority) + ' ' + esc(d.stage) + '</div>' : ''}
     </button>`,
         )
         .join('') || ''
@@ -172,10 +179,12 @@ async function choose(id, keep = false) {
     $('#detail').innerHTML = '<p>暂无匹配记录</p>'
     return
   }
+  if (doc?.id !== id) $('#detail').innerHTML = '<p>正在读取档案…</p>'
   const next = await api('version/' + id)
   if (seq !== request) return
   doc = next
   if (!keep) tab = doc.prev ? 'diff' : 'impact'
+  if (attachment?.vid !== id || !keep) attachment = null
   render()
   if (!keep) $('#detail').scrollTop = 0
 }
@@ -190,8 +199,82 @@ function excerpt(d) {
   const end = text.slice(0, 260).lastIndexOf('. ')
   return end > 80 ? text.slice(0, end + 1) : text.slice(0, 255) + '…'
 }
+function priorityBadge(level) {
+  return badge(level, level === '紧急' ? 'red' : level === '优先' ? 'amber' : 'blue')
+}
+function milestones(clock) {
+  if (!clock) return ''
+  const events = clock.events.map((e) => {
+    const label =
+      '<span>' + esc(e.name) + '</span><b>' + esc(e.date || (e.note === '待定' ? '待定' : '见条件')) + '</b>'
+    return e.line ? '<button data-line="' + e.line + '">' + label + '</button>' : '<div>' + label + '</div>'
+  })
+  const notes = clock.events.filter((e) => e.note && e.note !== '待定')
+  return `<div class="timeline">
+    <div class="row">${priorityBadge(clock.priority)} <b>${esc(clock.stage)}</b> <span>${esc(clock.action)}</span></div>
+    <div class="milestones">${events.join('')}</div>
+    ${notes.length ? '<details><summary>日期条件与过渡安排</summary>' + notes.map((e) => '<p>' + esc(e.name) + '　' + esc(e.note) + '</p>').join('') + '</details>' : ''}
+    </div>`
+}
+function fileLinks(d) {
+  const t = d.tracking
+  if (!t) return ''
+  if (!t.targets.length) return '<p class="warn">通报元数据 · 暂无可自动获取的官方文件，请核对通报原件。</p>'
+  const links = t.targets.map((target) => {
+    const f = d.files.find((file) => file.url === target.url)
+    const label = badge(target.role) + ' ' + esc(target.name)
+    if (!f) return '<div>' + label + ' · ' + link(target.url, '查看来源') + '</div>'
+    return `<div><button data-file="${f.id}">${label}</button>
+      ${f.prev ? '<button data-file="' + f.prev + '">上一版</button>' : ''}
+      <a href="/api/evidence-raw/${f.id}">下载 ${f.ext.toUpperCase()} ↓</a></div>`
+  })
+  return `<div class="tracking"><details>
+    <summary>官方文件 ${d.files.length}/${t.targets.length} · ${esc(t.status)}</summary>
+    ${links.join('')}
+    <div class="row">上次检查　${date(t.checked)} <button id="track" ${t.status === '处理中' ? 'disabled' : ''}>更新官方文件</button></div>
+    </details>${t.note ? '<p class="error">' + esc(t.note) + ' · 将自动重试</p>' : ''}</div>`
+}
+function analysisText(d, ai) {
+  const fields = {
+    summary: d.intel ? '情报摘要' : '变化摘要',
+    applicability: '适用对象与边界',
+    requirements: '条款与技术要求',
+    impact: '潜在影响',
+    action: '建议动作',
+    timing: '验证与跟踪安排',
+    uncertainty: '待核实',
+  }
+  const stale = d.files?.some((f) => !ai.fileIds?.includes(f.id))
+  const legacy = d.tracking && !ai.timing
+  return (
+    (stale || legacy
+      ? '<p class="warn">报告生成后证据或分析模板已更新。点击「分析本版」可重新核对。</p>'
+      : '') +
+    Object.entries(fields)
+      .filter(([key]) => ai[key])
+      .map(([key, label]) => '<b>' + label + '</b><p class="report">' + esc(ai[key]) + '</p>')
+      .join('') +
+    ai.evidence
+      .map((e) => {
+        const fileId = Number.isSafeInteger(e.fileId) ? e.fileId : ''
+        const documentId = Number.isSafeInteger(e.documentId) ? e.documentId : ''
+        const source = fileId
+          ? e.name
+          : documentId
+            ? '关联 #' + documentId
+            : e.version === 'previous'
+              ? '前版'
+              : '本版'
+        return `<button class="cite" data-line="${esc(e.line)}" data-file="${fileId}" data-evidence="${documentId}" data-old="${Number(e.version === 'previous')}">
+        <b>${esc(source)}${e.page ? ' · 第 ' + esc(e.page) + ' 页' : ''} L${esc(e.line)}</b>　${esc(e.quote)}</button>`
+      })
+      .join('')
+  )
+}
 function render() {
   const d = doc
+  const filesOpen = $('.tracking details')?.open
+  const datesOpen = $('.timeline details')?.open
   const tabs = { diff: '版本对比', impact: '技术影响', original: '原文证据', review: '人工复核' }
   $('#detail').innerHTML = `
     <div class="row">${badge(d.kind, 'blue')} ${badge(d.reviewed ? '已复核' : d.event, d.reviewed ? 'ok' : '')}<time>${esc(d.source)}　${esc(d.ref)}</time></div>
@@ -199,7 +282,7 @@ function render() {
     ${name(d) !== d.title ? '<p class="subtitle">' + esc(d.title) + '</p>' : ''}
     <div class="actions">${link(d.url, d.intel ? '查看来源' : '官方来源')}${d.notificationLink ? link(d.notificationLink, 'WTO 通报原件') : ''}<a href="/api/raw/${d.id}">下载快照 ↓</a>
     <select aria-label="历史版本" id="version">${d.history.map((h) => '<option value="' + h.id + '" ' + (d.id === h.id ? 'selected' : '') + '>' + esc(h.ref) + ' · #' + h.id + '</option>').join('')}</select></div>
-    ${!d.intel && (d.source === 'ISO' || d.source === 'SC19' || d.ext === 'json') ? '<p class="warn">仅有目录或通报数据，未取得规范全文。</p>' : ''}
+    ${d.tracking ? fileLinks(d) : !d.intel && (d.source === 'ISO' || d.source === 'SC19' || d.ext === 'json') ? '<p class="warn">仅有目录或通报数据，未取得规范全文。</p>' : ''}
     ${d.intel ? '<div class="score">' + badge(d.intel.category, 'blue') + ' ' + badge('收录时 ' + d.intel.score + ' 分', 'ok') + ' ' + esc(d.intel.tags.join(' · ')) + '<p>' + esc(d.intel.reasons.join('　')) + '</p></div>' : ''}
     ${d.localOnly ? '<p class="warn">修订说明仅供本地复核，已禁用模型分析。</p>' : ''}
     <div class="tabs">${Object.entries(tabs)
@@ -254,6 +337,7 @@ function render() {
       (r.why ? '　' + esc(r.why) : '') +
       '</button>'
     panel.innerHTML =
+      milestones(d.timing) +
       (d.intel
         ? `
     <div class="brief"><b>${esc(d.kind)} · ${esc(d.date || '日期待核')}</b>
@@ -263,44 +347,8 @@ function render() {
     ${d.intel.peers.length ? '<h3>相似报道 · 可能为转载</h3>' + d.intel.peers.map(linked).join('') : ''}`
         : '') +
       `<div class="row"><b>AI 分析</b>${badge(job?.status || '未分析')}<button class="primary" id="ai" ${d.localOnly || !state.ai.model || ['等待', '处理中'].includes(job?.status) ? 'disabled' : ''}>分析本版</button></div>
-    <p>${!state.ai.model ? '未配置 AI API，当前仅提供关键词匹配的核查建议。' : esc(job?.detail)}</p>
-    ${
-      ai
-        ? '<p>' +
-          esc(d.report.model) +
-          ' · ' +
-          date(d.report.created) +
-          '</p>' +
-          [d.intel ? '情报摘要' : '变化摘要', '潜在影响', '建议动作', '待核实']
-            .map(
-              (name, i) =>
-                '<b>' +
-                name +
-                '</b><p>' +
-                esc(ai[['summary', 'impact', 'action', 'uncertainty'][i]]) +
-                '</p>',
-            )
-            .join('') +
-          ai.evidence
-            .map(
-              (e) =>
-                '<button class="cite" data-line="' +
-                e.line +
-                '" data-evidence="' +
-                (Number.isSafeInteger(e.documentId) ? e.documentId : '') +
-                '" data-old="' +
-                Number(e.version === 'previous') +
-                '">' +
-                (e.documentId ? '关联 #' + e.documentId : e.version === 'previous' ? '前版' : '本版') +
-                ' L' +
-                e.line +
-                '　' +
-                esc(e.quote) +
-                '</button>',
-            )
-            .join('')
-        : ''
-    }
+    <p>${!state.ai.model ? '配置 AI API 后可生成新报告。' : esc(job?.detail)}</p>
+    ${ai ? '<p>' + esc(d.report.model) + ' · ' + date(d.report.created) + '</p>' + analysisText(d, ai) : ''}
     <h3>${d.intel ? '研发核查建议' : '关键词核查建议'} · ${!d.intel && d.changes?.length ? '差异行' : '当前文本'}</h3>
     ${d.hints.map((h) => '<button class="cite" data-line="' + h.n + '" data-old="' + Number(h.type === '-') + '"><b>' + esc(h.name) + '</b>　' + esc(h.action) + '　' + (h.type === '-' ? '前版' : '本版') + ' L' + h.n + ' ↗</button>').join('') || '<p>未命中预设关键词，请人工判断。</p>'}`
   }
@@ -324,10 +372,12 @@ function render() {
           .join(''),
     )
   }
-  if (tab === 'impact' && d.intel && d.related.length) {
+  if (tab === 'impact' && d.related.length) {
     panel.insertAdjacentHTML(
       'beforeend',
-      '<h3>关联法规、标准与报道</h3><p>按研发主题和企业匹配，适用性需独立复核。</p>' +
+      (d.intel
+        ? '<h3>关联法规、标准与报道</h3><p>按研发主题和企业匹配，适用性需独立复核。</p>'
+        : '<h3>引用法规的本地版本</h3><p>按法规编号关联，需核对适用版本及修订关系。</p>') +
         d.related
           .map(
             (r) =>
@@ -347,14 +397,23 @@ function render() {
     )
   }
   if (tab === 'original') {
-    panel.innerHTML = `<p>采集于 ${date(d.captured)} · ${d.ext.toUpperCase()} · ${link(d.file, '采集地址')}</p><code class="hash">SHA-256　${d.sha}</code>
+    const source = attachment || d
+    panel.innerHTML =
+      (attachment
+        ? `<div class="row"><b>${esc(source.role)} · ${esc(source.name)}</b>
+      <button data-tab="original">返回通报</button>
+      ${source.prev ? '<button data-file="' + source.prev + '">上一版</button>' : ''}
+      ${source.origin !== source.file ? link(source.origin, '引用来源') : ''}
+      <a href="/api/evidence-raw/${source.id}">下载此版 ↓</a></div>`
+        : '') +
+      `<p>采集于 ${date(source.captured)} · ${source.ext.toUpperCase()} · ${link(source.file, '采集地址')}</p><code class="hash">SHA-256　${source.sha}</code>
     ${d.intel ? '<p>' + (d.ext === 'json' ? '检索或订阅的结构化摘录，可能截断。' : '网页快照，正文提取可能截断。') + ' ' + d.intel.mentions.map((m) => link(m.link, m.host)).join('　') + '</p>' : ''}
     ${d.bases ? '<p>关联 CELEX　' + esc(d.bases) + '</p>' : ''}
     ${d.source === 'ISO' && d.ext === 'json' ? '<p>基于 ' + link('https://www.iso.org/open-data.html', 'ISO Open Data') + ' iso_deliverables_metadata · ' + link('https://opendatacommons.org/licenses/by/1-0/', 'ODC-By 1.0') + '</p>' : ''}
     ${['ISO', 'SC19'].includes(d.source) && d.ext === 'html' ? '<p>ISO 官方目录原始表格行，仅记录编号、标题与项目阶段。</p>' : ''}
     <p>行号对应归档提取文本，图表和排版以下载快照为准。</p>
     <input id="find" type="search" placeholder="在本版原文中检索"><div id="text"></div>`
-    const rows = d.body.split('\n')
+    const rows = source.body.split('\n')
     const draw = () => {
       const q = $('#find').value.toLowerCase()
       $('#text').innerHTML =
@@ -373,6 +432,8 @@ function render() {
     panel.innerHTML = `<h3>本版复核记录</h3><textarea maxlength="1500" rows="7" id="memo" placeholder="记录适用机型、技术判断、待办及责任人">${esc(d.memo)}</textarea>
     <div class="row"><label><input type="checkbox" id="reviewed" ${d.reviewed ? 'checked' : ''}> 已完成复核</label><button id="save" class="primary">保存记录</button></div>`
   }
+  if (filesOpen) $('.tracking details')?.setAttribute('open', '')
+  if (datesOpen) $('.timeline details')?.setAttribute('open', '')
 }
 function trends() {
   const groups = new Map()
@@ -451,6 +512,13 @@ async function refresh() {
   const next = await api('state')
   if (state === next || JSON.stringify(state) === JSON.stringify(next)) return
   const changed = JSON.stringify(next.jobs) !== JSON.stringify(state?.jobs)
+  const previous = state?.docs.find((d) => d.id === selected)
+  const updated = next.docs.find((d) => d.id === selected)
+  const tracked =
+    updated &&
+    (previous?.day !== updated.day ||
+      previous?.checked !== updated.checked ||
+      previous?.trackingStatus !== updated.trackingStatus)
   const first = !state
   state = next
   if (first) controls()
@@ -486,7 +554,18 @@ async function refresh() {
     .join('')
   if (desk()) {
     filter()
-    if (changed && selected && tab === 'impact') await choose(selected, true)
+    if ((changed || tracked) && selected && selected === doc?.id) {
+      const seq = request
+      const current = await api('version/' + selected)
+      if (seq !== request) return
+      doc = current
+      if (tab === 'impact') render()
+      else if (tracked && $('.tracking')) {
+        const open = $('.tracking details')?.open
+        $('.tracking').outerHTML = fileLinks(doc)
+        if (open) $('.tracking details')?.setAttribute('open', '')
+      }
+    }
   } else other()
 }
 $('#query').oninput = $('#source').onchange = $('#scope').onchange = filter
@@ -533,13 +612,27 @@ document.addEventListener('click', async (e) => {
     if (innerWidth < 800) $('#detail').scrollIntoView()
   }
   if (a.tab) {
+    ++request
+    attachment = null
     tab = a.tab
     render()
   }
-  if (a.line) {
-    if (a.old === '1') await choose(doc.prev)
+  if (a.file) {
+    const seq = ++request
+    const file = await api('evidence/' + a.file)
+    if (seq !== request || file.vid !== selected) return
+    attachment = file
     tab = 'original'
     render()
+    if (!a.line) $('#panel').scrollIntoView({ block: 'nearest' })
+  }
+  if (a.line && !a.file) {
+    if (a.old === '1') await choose(doc.prev)
+    attachment = null
+    tab = 'original'
+    render()
+  }
+  if (a.line) {
     const line = $('#l' + a.line)
     if (line) {
       line.classList.add('focus')
@@ -554,6 +647,10 @@ document.addEventListener('click', async (e) => {
       enabled: !state.feeds.find((f) => f.source === a.toggle).enabled,
     })
   if (a.retry) await act({ type: 'retry', id: +a.retry })
+  if (b.id === 'track') {
+    await act({ type: 'track', id: selected })
+    toast('正在核对官方文件')
+  }
   if (b.id === 'ai') await act({ type: 'analyze', id: selected })
   if (b.id === 'save') {
     const id = selected

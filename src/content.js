@@ -73,7 +73,12 @@ export function compare(before, after) {
   return result
 }
 const topics = [
-  [/brak(e|ing)|тормоз/i, '制动系统', '核对制动试验条件、挂车接口与试验报告'],
+  [
+    /\bUTTO\b|tractor transmission oil|wet brakes?\b/i,
+    '油液与湿式制动',
+    '核对共用油池、油品等级、湿式摩擦兼容性与供应商检测报告',
+  ],
+  [/brak(e|ing)|тормоз/i, '制动系统', '核对适用车辆类别、制动功能及试验报告'],
   [
     /roll.over|\brops\b|falling objects?|защитн.{1,8}конструк/i,
     '防护装置',
@@ -90,10 +95,12 @@ const topics = [
   [/noise|шум/i, '噪声', '复查测点、工况和限值'],
 ]
 export function hints(text, changes) {
+  const lubricant = /\bUTTO\b|tractor transmission oil|ICS 75\.100/i.test(text)
   const rows = changes?.length
     ? changes
     : text.split('\n').map((text, i) => ({ n: i + 1, text, type: '+' }))
   return topics.flatMap(([re, name, action]) => {
+    if (lubricant && name === '制动系统') return []
     const hit = rows.find((r) => !r.editorial && re.test(r.text))
     return hit ? [{ name, action, n: hit.n, type: hit.type }] : []
   })

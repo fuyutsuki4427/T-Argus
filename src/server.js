@@ -7,6 +7,7 @@ import { sources } from './sources.js'
 import { stats } from './agent.js'
 import { createRunner } from './runner.js'
 import { hash } from './content.js'
+import { timing } from './timeline.js'
 
 const host = process.env.HOST || '127.0.0.1',
   port = Number(process.env.PORT || 4317)
@@ -41,9 +42,27 @@ function state() {
       .filter((f) => Object.hasOwn(sources, f.source))
       .map((f) => ({ ...f, ...sources[f.source] })),
     docs: all(`SELECT id,source,ref,title,kind,date,captured,ext,prev,event,reviewed,bases,pending,
-      i.score,i.category,i.cluster,i.tags,
+      i.score,i.category,i.cluster,i.tags,t.status AS trackingStatus,t.checked,
+      CASE WHEN t.dates IS NOT NULL AND NOT EXISTS(SELECT 1 FROM version newer
+        WHERE newer.source=version.source AND newer.doc=version.doc AND newer.id>version.id)
+        THEN t.dates END AS dates,
+      (SELECT count(DISTINCT url) FROM evidence WHERE vid=version.id) AS fileCount,
+      EXISTS(SELECT 1 FROM evidence WHERE vid=version.id AND prev IS NOT NULL) AS revised,
       EXISTS(SELECT 1 FROM analysis WHERE vid=version.id) AS analyzed
-      FROM version LEFT JOIN intel i ON i.vid=version.id ORDER BY (event!='建档') DESC, CASE WHEN event='建档' THEN date ELSE captured END DESC,id DESC`),
+      FROM version LEFT JOIN intel i ON i.vid=version.id LEFT JOIN tracking t ON t.vid=version.id
+      ORDER BY (event!='建档') DESC, CASE WHEN event='建档' THEN date ELSE captured END DESC,id DESC`).map(
+      ({ dates, ...d }) => {
+        if (!dates) return d
+        const clock = timing(JSON.parse(dates))
+        return {
+          ...d,
+          priority: clock?.priority,
+          stage: clock?.stage,
+          nextDate: clock?.next,
+          day: clock?.today,
+        }
+      },
+    ),
     runs: all('SELECT * FROM run ORDER BY id DESC LIMIT 100'),
     jobs: all(
       'SELECT job.*,ref FROM job JOIN version ON version.id=job.vid ORDER BY job.id DESC LIMIT 100',
@@ -105,22 +124,25 @@ async function handle(req, res) {
       }
       return send(200, state())
     }
-    const match = url.match(/^\/api\/(version|raw)\/(\d+)$/)
+    const match = url.match(/^\/api\/(version|raw|evidence|evidence-raw)\/(\d+)$/)
     if (match) {
       const id = Number(match[2])
       if (match[1] === 'version') {
         const doc = store.detail(id)
         return send(doc ? 200 : 404, doc || '无此版本')
       }
-      const row = one(
-        'SELECT bytes,sha,ext FROM version JOIN blob ON blob.hash=version.sha WHERE id=?',
-        id,
-      )
+      if (match[1] === 'evidence') {
+        const file = one('SELECT * FROM evidence WHERE id=?', id)
+        return send(file ? 200 : 404, file || '无此附件')
+      }
+      const table = match[1] === 'raw' ? 'version' : 'evidence'
+      const row = one(`SELECT bytes,sha,ext FROM ${table} JOIN blob ON blob.hash=${table}.sha WHERE id=?`, id)
       if (!row) return send(404, '快照不存在')
       if (hash(row.bytes) !== row.sha) return send(500, '快照校验失败')
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
-        'Content-Disposition': 'attachment; filename="argus-' + id + '.' + row.ext + '"',
+        'Content-Disposition':
+          'attachment; filename="argus-' + (table === 'evidence' ? 'file-' : '') + id + '.' + row.ext + '"',
       })
       return res.end(row.bytes)
     }
@@ -160,6 +182,10 @@ async function handle(req, res) {
     } else if (Number.isSafeInteger(id) && one('SELECT id FROM version WHERE id=?', id)) {
       if (type === 'review' && typeof memo === 'string' && typeof enabled === 'boolean') {
         exec('UPDATE version SET reviewed=?,memo=? WHERE id=?', Number(enabled), memo.slice(0, 1500), id)
+      } else if (type === 'track') {
+        const task = runner.track(id, true)
+        if (!task) return send(400, '没有可自动跟踪的官方文件')
+        background(task)
       } else if (type === 'analyze' && stats(store).model) {
         if (store.detail(id).localOnly) return send(403, '该资料仅供本地复核')
         store.queue(id, 'AI')
@@ -184,7 +210,13 @@ const server = createServer((req, res) =>
 server.listen(port, host, () => {
   console.log('T-Argus http://' + host + ':' + port)
   const scan = () => background(runner.tick())
+  const track = () => {
+    const task = runner.track()
+    if (task) background(task)
+  }
   scan()
+  track()
   setInterval(scan, 60000)
+  setInterval(track, 10000)
   setInterval(() => background(runner.work()), 5000)
 })

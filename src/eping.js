@@ -5,6 +5,41 @@ const relevant = /\b(?:tractors?|tracteurs?|tractores|trator(?:es)?)\b|agricultu
 const agriculture = /agricultur|agricol|agrícol|forest(?:ry|ier|al)|\bfarm\b|65\.060\.10/i
 const plain = (s) => s ? html(Buffer.from(String(s))).text : ''
 
+// Append to the original ePing layout so pre-upgrade citations retain their line numbers.
+function fullFields(row) {
+  const extra = []
+  for (const [name, field] of [
+    ['Product coverage', 'productsFreeText'],
+    ['Description', 'description'],
+    ['Title', 'title'],
+  ]) {
+    const short = row[field + 'Plain']
+    const full = plain(row[field])
+    if (short && clean(full).length > clean(short).length)
+      extra.push(name + ' (full) ' + full)
+  }
+  return extra
+}
+function supplement(row) {
+  const extra = []
+  for (const [label, key] of [
+    ['Proposed adoption', 'proposedAdoptionDate'],
+    ['Proposed entry into force', 'proposedEntryIntoForceDate'],
+  ]) {
+    if (row[key] && row[key + 'Text']?.trim())
+      extra.push(label + ' · conditions / transition\n' + row[key + 'Text'])
+    if (row[key + 'ToBeDetermined']) extra.push(label + ' · to be determined')
+  }
+  if (row.proposedEntryIntoForceFromAdoption6Months)
+    extra.push('Proposed entry into force · 6 months from adoption')
+  for (const field of [row.relevantDocumentTitle, row.description]) {
+    const references = html(Buffer.from(String(field || '')))
+    for (const href of references.links)
+      if (/^https?:\/\//i.test(href) && !references.text.includes(href)) extra.push('Reference ' + href)
+  }
+  return extra.join('\n')
+}
+
 export function notification(row, file) {
   const ref = clean(row.documentSymbol || '')
   const date = row.distributionDate?.slice(0, 10)
@@ -13,7 +48,8 @@ export function notification(row, file) {
   const title = row.titlePlain || plain(row.title)
   const description = row.descriptionPlain || plain(row.description)
   const products = row.productsFreeTextPlain || plain(row.productsFreeText)
-  const scope = [title, description, products, row.icsCodeText].join(' ')
+  const expanded = fullFields(row)
+  const scope = [title, description, products, row.icsCodeText, ...expanded].join(' ')
   if (!relevant.test(scope)) return
   const url = 'https://eping.wto.org/en/Search?viewData=' + encodeURIComponent(ref)
   const text = lines([
@@ -26,7 +62,7 @@ export function notification(row, file) {
     (row.proposedEntryIntoForceDate || row.proposedEntryIntoForceDateText) &&
       'Proposed entry into force ' + (row.proposedEntryIntoForceDate || row.proposedEntryIntoForceDateText),
     row.publicationDate && 'Publication ' + row.publicationDate,
-    row.linkToNotification, row.notifiedDocumentLink,
+    row.linkToNotification, row.notifiedDocumentLink, ...expanded, supplement(row),
   ].filter(Boolean).join('\n'))
   return {
     key: String(row.id), ref, date,
