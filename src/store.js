@@ -11,6 +11,8 @@ import { loadAiConfig } from './settings.js'
 import { classifyEquipment, parseDomains } from './equipment.js'
 
 export const now = () => new Date().toISOString()
+export const normalizeTitle = (title) => String(title || '').replace(/\s+/g, ' ').trim()
+export const titleHash = (title) => hash(normalizeTitle(title))
 const localOnly = (source, key) => source === 'OECD' && key === 'amendments'
 function backfillDomains({ db, all, exec }) {
   db.exec('BEGIN IMMEDIATE')
@@ -55,7 +57,16 @@ export function openStore(dir) {
     CREATE TABLE IF NOT EXISTS analysis(
       vid INTEGER PRIMARY KEY,created TEXT,model TEXT,report TEXT);
     CREATE TABLE IF NOT EXISTS usage(
-      id INTEGER PRIMARY KEY,created TEXT,vid INTEGER,tokens INTEGER DEFAULT 0,input INTEGER,output INTEGER);
+      id INTEGER PRIMARY KEY,created TEXT,vid INTEGER,tokens INTEGER DEFAULT 0,input INTEGER,output INTEGER,
+      kind TEXT NOT NULL DEFAULT 'analysis');
+    CREATE TABLE IF NOT EXISTS title_translation(
+      hash TEXT PRIMARY KEY,
+      source_title TEXT NOT NULL,
+      title_zh TEXT NOT NULL,
+      context_kind TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      updated TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS setting(
       key TEXT PRIMARY KEY,value TEXT NOT NULL,updated TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS patrol(
@@ -73,6 +84,8 @@ export function openStore(dir) {
   const all = (sql, ...args) => db.prepare(sql).all(...args)
   const one = (sql, ...args) => db.prepare(sql).get(...args)
   const exec = (sql, ...args) => db.prepare(sql).run(...args)
+  if (!all('PRAGMA table_info(usage)').some(({ name }) => name === 'kind'))
+    db.exec("ALTER TABLE usage ADD COLUMN kind TEXT NOT NULL DEFAULT 'analysis'")
   backfill({ db, all, one, exec })
   backfillDomains({ db, all, exec })
   for (const s of Object.keys(sources)) exec('INSERT OR IGNORE INTO feed(source) VALUES (?)', s)
@@ -156,6 +169,14 @@ export function openStore(dir) {
       kind,
     )
   }
+  function titleMap() {
+    return new Map(all('SELECT hash,title_zh FROM title_translation').map((row) => [row.hash, row.title_zh]))
+  }
+  function titleFor(title) {
+    return one('SELECT title_zh FROM title_translation WHERE hash=?', titleHash(title))?.title_zh || ''
+  }
+  const withTitles = (items) =>
+    Array.isArray(items) ? items.map((item) => ({ ...item, titleZh: titleFor(item.title) })) : items
   function detail(id) {
     const v = one('SELECT * FROM version WHERE id=?', id)
     if (!v) return
@@ -168,13 +189,16 @@ export function openStore(dir) {
     )
     const report = one('SELECT * FROM analysis WHERE vid=?', id)
     const intel = story({ all, one }, id)
+    const links = intel ? { related: related({ all }, { ...v, intel }) } : regulationInfo({ all, one }, v)
     const domains = parseDomains(v.domains)
     return {
       ...v,
+      titleZh: titleFor(v.title),
       domains: domains.length ? domains : classifyEquipment({ ...v, tags: intel?.tags }),
-      intel,
-      coverage: intel ? [] : coverage({ all }, v),
-      ...(intel ? { related: related({ all }, { ...v, intel }) } : regulationInfo({ all, one }, v)),
+      intel: Array.isArray(intel?.peers) ? { ...intel, peers: withTitles(intel.peers) } : intel,
+      coverage: intel ? [] : withTitles(coverage({ all }, v)),
+      ...links,
+      related: withTitles(links.related),
       localOnly: localOnly(v.source, v.doc),
       notificationLink:
         v.source === 'WTO'
@@ -190,6 +214,6 @@ export function openStore(dir) {
       jobs: all('SELECT kind,status,detail FROM job WHERE vid=?', id),
     }
   }
-  const storeRef = { dir, db, all, one, exec, latest, save, detail, queue }
+  const storeRef = { dir, db, all, one, exec, latest, save, detail, queue, titleMap, titleFor }
   return storeRef
 }

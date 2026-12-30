@@ -1529,6 +1529,25 @@ summary {
   margin-bottom: 14px;
   color: var(--ink);
 }
+.translate-box {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.translate-box .row {
+  margin-bottom: 6px;
+}
+.translate-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.mt-8 {
+  margin-top: 8px;
+}
 .switch-row input {
   margin-top: 3px;
 }

@@ -6,13 +6,14 @@ import { timingSafeEqual } from 'node:crypto'
 import { openStore } from './store.js'
 import { sources } from './sources.js'
 import { inferDocDate, compareDocs, REG_SORT_MODES, INTEL_SORT_MODES } from './sorting.js'
-import { stats, fetchModels, testAiConnection } from './agent.js'
+import { stats, fetchModels, sanitizeError, testAiConnection } from './agent.js'
 import { createRunner } from './runner.js'
 import { hash } from './content.js'
 import { timing } from './timeline.js'
 import { password } from './password.js'
-import { relayHeartbeat, relayOnline } from './relay.js'
-import { publicAiSettings, resetAiSettings, saveAiSettings } from './settings.js'
+import { configuredModel, relayHeartbeat, relayOnline } from './relay.js'
+import { loadAiConfig, publicAiSettings, resetAiSettings, saveAiSettings } from './settings.js'
+import { titleHash } from './translate.js'
 
 const host = process.env.HOST || '127.0.0.1',
   port = Number(process.env.PORT || 4317)
@@ -57,6 +58,12 @@ const started = Date.now()
 let testingAi = false
 
 function state() {
+  const tMap = store.titleMap()
+  const withTitle = (row) => ({ ...row, titleZh: tMap.get(titleHash(row.title)) || '' })
+  const patrol = runner.patrolStatus()
+  for (const record of [patrol.active, patrol.last]) {
+    if (Array.isArray(record?.findings)) record.findings = record.findings.map(withTitle)
+  }
   return {
     explore: discovery(store),
     equipmentDomains: EQUIPMENT_DOMAINS,
@@ -75,7 +82,7 @@ function state() {
       FROM version LEFT JOIN intel i ON i.vid=version.id LEFT JOIN tracking t ON t.vid=version.id
       ORDER BY id DESC`).map(
       ({ dates, domains, ...row }) => {
-        const d = { ...row, domains: parseDomains(domains), ...inferDocDate(row) }
+        const d = { ...withTitle(row), domains: parseDomains(domains), ...inferDocDate(row) }
         if (!dates) return d
         const clock = timing(JSON.parse(dates))
         return {
@@ -93,7 +100,8 @@ function state() {
     ),
     busy: runner.busy,
     interval: runner.interval,
-    patrol: runner.patrolStatus(),
+    patrol,
+    translation: runner.translationStatus(tMap),
     ai: stats(store),
     settings: publicAiSettings(store, relayHeartbeat()),
     webhook: !!process.env.WEBHOOK_URL,
@@ -223,12 +231,16 @@ async function handle(req, res) {
       }
       const ai = stats(store)
       if (ai.model && ai.calls < ai.limit && ai.relayOnline !== false) background(runner.work())
+      if (loadAiConfig(store).autoTranslateTitles && ai.model && ai.relayOnline !== false)
+        background(runner.translateTitles({ force: false, drain: true }))
       return send(200, { ok: true, settings: publicAiSettings(store, relayHeartbeat()), ai })
     }
     if (url === '/api/settings/reset') {
       resetAiSettings(store)
       const ai = stats(store)
       if (ai.model && ai.calls < ai.limit && ai.relayOnline !== false) background(runner.work())
+      if (loadAiConfig(store).autoTranslateTitles && ai.model && ai.relayOnline !== false)
+        background(runner.translateTitles({ force: false, drain: true }))
       return send(200, { ok: true, settings: publicAiSettings(store, relayHeartbeat()), ai })
     }
     if (url === '/api/settings/models') {
@@ -253,7 +265,11 @@ async function handle(req, res) {
     }
     const action = body
     const { type, source, id, memo, enabled } = action || {}
-    if (
+    if (type === 'translate-titles') {
+      if (!configuredModel(store)) return send(400, '请先在系统设置中配置可用 AI 模型')
+      if (relayOnline(store) === false) return send(503, '本机 Magpie 中继当前离线，请确认在线后再试')
+      background(runner.translateTitles({ force: true, drain: true }))
+    } else if (
       type === 'decide' &&
       typeof action.host === 'string' &&
       ['follow', 'ignore', ''].includes(action.decision)
@@ -274,7 +290,16 @@ async function handle(req, res) {
     } else if (type === 'toggle' && Object.hasOwn(sources, source) && typeof enabled === 'boolean') {
       exec('UPDATE feed SET enabled=? WHERE source=?', Number(enabled), source)
     } else if (Number.isSafeInteger(id) && one('SELECT id FROM version WHERE id=?', id)) {
-      if (type === 'review' && typeof memo === 'string' && typeof enabled === 'boolean') {
+      if (type === 'translate-title') {
+        if (!configuredModel(store)) return send(400, '请先在系统设置中配置可用 AI 模型')
+        if (relayOnline(store) === false) return send(503, '本机 Magpie 中继当前离线，请确认在线后再试')
+        try {
+          const { titleZh, skipped } = await runner.translateOne(id)
+          return send(200, { ok: true, titleZh, skipped })
+        } catch (e) {
+          return send(e.statusCode || 502, sanitizeError(e.message || '标题翻译失败', loadAiConfig(store).apiKey))
+        }
+      } else if (type === 'review' && typeof memo === 'string' && typeof enabled === 'boolean') {
         exec('UPDATE version SET reviewed=?,memo=? WHERE id=?', Number(enabled), memo.slice(0, 1500), id)
       } else if (type === 'track') {
         const task = runner.track(id, true)
@@ -310,7 +335,9 @@ server.listen(port, host, () => {
   }
   scan()
   track()
+  background(runner.translateTitles({ force: false, drain: true }))
   setInterval(scan, 60000)
   setInterval(track, 10000)
   setInterval(() => background(runner.work()), 5000)
+  setInterval(() => background(runner.translateTitles({ force: false, drain: true })), 15000)
 })

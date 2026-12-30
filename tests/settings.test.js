@@ -53,6 +53,26 @@ const sampleDoc = (text) => ({
   ext: 'html',
 })
 
+test('autoTranslateTitles defaults to true and honors environment, save, and reset', (t) => {
+  withEnv(t, { AI_AUTO_TRANSLATE: undefined, AI_RELAY_DIR: undefined, AI_BASE_URL: 'https://api.openai.com/v1' })
+  const { store } = makeStore(t)
+  assert.equal(loadAiConfig(store).autoTranslateTitles, true)
+  assert.equal(publicAiSettings(store).autoTranslateTitles, true)
+
+  process.env.AI_AUTO_TRANSLATE = '0'
+  assert.equal(loadAiConfig(store).autoTranslateTitles, false)
+  assert.equal(saveAiSettings(store, { autoTranslateTitles: true }).autoTranslateTitles, true)
+  assert.equal(saveAiSettings(store, {}).autoTranslateTitles, true)
+  assert.throws(() => saveAiSettings(store, { autoTranslateTitles: 'false' }), /布尔值/)
+  assert.equal(publicAiSettings(store).autoTranslateTitles, true)
+  assert.equal(resetAiSettings(store).autoTranslateTitles, false)
+
+  delete process.env.AI_AUTO_TRANSLATE
+  assert.equal(saveAiSettings(store, { autoTranslateTitles: false }).autoTranslateTitles, false)
+  assert.equal(publicAiSettings(store).autoTranslateTitles, false)
+  assert.equal(resetAiSettings(store).autoTranslateTitles, true)
+})
+
 test('API Key AES-256-GCM 加密存储、脱敏展示、密钥缺失容错与恢复默认', (t) => {
   withEnv(t, {
     AI_RELAY_DIR: undefined,

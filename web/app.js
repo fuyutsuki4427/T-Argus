@@ -336,9 +336,15 @@ const titles = {
   '32016R1628': '非道路移动机械第五阶段排放法规 · (EU) 2016/1628',
 }
 function name(d) {
-  const base = d.ref.split('-')[0]
-  return titles[base] || d.title
+  const base = String(d?.ref || '').split('-')[0]
+  return titles[base] || d?.titleZh || d?.title || ''
 }
+function docTitle(r) {
+  const live = r?.id ? state?.docs?.find((x) => x.id === r.id) : null
+  return name(live || r)
+}
+const canTranslateTitle = (d) =>
+  !!d?.title && /[A-Za-z\u0400-\u04FF]/.test(d.title) && !titles[String(d.ref || '').split('-')[0]]
 const pending = (d) => d.event !== '建档' && !d.reviewed
 const badge = (v, c = '') => '<span class="badge ' + c + '">' + esc(v) + '</span>'
 const link = (url, label) =>
@@ -396,7 +402,7 @@ function renderFindingsCards(findings, showAll, status = '') {
   const cards = slice
     .map((f) => {
       const liveDoc = state?.docs?.find((d) => d.id === f.id)
-      const displayTitle = liveDoc ? name(liveDoc) : f.title
+      const displayTitle = liveDoc ? name(liveDoc) : f.titleZh || f.title
       const scoreHtml = typeof f.score === 'number' ? badge(f.score + ' 分', f.score >= 65 ? 'ok' : '') : ''
       const domHtml = domainBadgesHtml(liveDoc || f)
       return `<button type="button" class="finding-item" data-jump="${f.id}">
@@ -1086,7 +1092,11 @@ function render(preserveState = false) {
     <div class="row">${badge(d.kind, 'blue')} ${badge(d.reviewed ? '已复核' : d.event, d.reviewed ? 'ok' : '')} ${domainBadgesHtml(d, true)}<time>${esc(d.source)}　${esc(d.ref)}</time></div>
     <h2>${esc(name(d))}</h2>
     ${name(d) !== d.title ? '<p class="subtitle">' + esc(d.title) + '</p>' : ''}
-    <div class="actions">${link(d.url, d.intel ? '查看来源' : '官方来源')}${d.notificationLink ? link(d.notificationLink, 'WTO 通报原件') : ''}<a href="/api/raw/${d.id}">下载快照 ↓</a>
+    <div class="actions">${link(d.url, d.intel ? '查看来源' : '官方来源')}${d.notificationLink ? link(d.notificationLink, 'WTO 通报原件') : ''}<a href="/api/raw/${d.id}">下载快照 ↓</a>${
+      canTranslateTitle(d)
+        ? `<button type="button" id="translate-title" ${!state?.ai?.model || state?.ai?.relayOnline === false ? 'disabled title="' + (!state?.ai?.model ? '请先在系统设置中配置可用 AI 模型' : '本机 Magpie 中继当前离线') + '"' : ''}>${d.titleZh ? '重译标题' : '翻译标题'}</button>`
+        : ''
+    }
     <select aria-label="历史版本" id="version">${d.history.map((h) => '<option value="' + h.id + '" ' + (d.id === h.id ? 'selected' : '') + '>' + esc(h.ref) + ' · #' + h.id + '</option>').join('')}</select></div>
     ${d.tracking ? fileLinks(d) : !d.intel && (d.source === 'ISO' || d.source === 'SC19' || d.ext === 'json') ? '<p class="warn">仅有目录或通报数据，未取得规范全文。</p>' : ''}
     ${d.intel ? '<div class="score">' + badge(d.intel.category, 'blue') + ' ' + badge('收录时 ' + d.intel.score + ' 分', 'ok') + ' ' + esc(d.intel.tags.join(' · ')) + '<p>' + esc(d.intel.reasons.join('　')) + '</p></div>' : ''}
@@ -1139,7 +1149,7 @@ function render(preserveState = false) {
       ' ' +
       esc(r.ref) +
       ' · ' +
-      esc(r.title) +
+      esc(docTitle(r)) +
       (r.why ? '　' + esc(r.why) : '') +
       '</button>'
     panel.innerHTML =
@@ -1174,7 +1184,7 @@ function render(preserveState = false) {
               ' ' +
               esc(r.why) +
               ' · ' +
-              esc(r.title) +
+              esc(docTitle(r)) +
               '</button>',
           )
           .join(''),
@@ -1198,7 +1208,7 @@ function render(preserveState = false) {
               ' · ' +
               esc(r.kind ? r.kind + ' · ' + r.why : r.why) +
               '<br>' +
-              esc(r.title) +
+              esc(docTitle(r)) +
               '</button>',
           )
           .join(''),
@@ -1435,8 +1445,9 @@ function other(force = false) {
           })
           .join('')
       : '<p>暂无单源采集记录</p>'
+    const tr = state.translation || {}
     $('#other').innerHTML =
-      `<h3>今日 AI 用量 · UTC</h3><p>${ai.calls} / ${ai.limit} 次请求，已回报 ${fmtNum(ai.tokens)} Token，${ai.missing} 次无用量数据。Webhook ${state.webhook ? '已配置' : '未配置'}。</p>
+      `<h3>今日 AI 用量 · UTC</h3><p>深度分析 ${ai.calls} / ${ai.limit} 次请求（已回报 ${fmtNum(ai.tokens)} Token，${ai.missing} 次无用量数据）；标题翻译今日 ${ai.translateCalls || 0} 次（${fmtNum(ai.translateTokens || 0)} Token），累计已译 ${fmtNum(tr.translated || 0)} / ${fmtNum(tr.total || 0)} 条。Webhook ${state.webhook ? '已配置' : '未配置'}。</p>
     <h3>最近巡检轮次</h3>${patrolHistoryHtml}
     <h3>后台任务</h3>${jobsHtml}
     <h3>最近 100 次单源采集</h3>${runsHtml}`
@@ -1445,10 +1456,22 @@ function other(force = false) {
 function settingsUsageHtml() {
   const ai = state.ai || {}
   const cfg = state.settings || {}
+  const tr = state.translation || {}
   const calls = Number(ai.calls || 0)
   const limit = Number(ai.limit ?? cfg.callsPerDay ?? 0)
   const pct = limit > 0 ? Math.min(100, Math.round((calls / limit) * 100)) : calls > 0 ? 100 : 0
   const barCls = limit === 0 || pct >= 100 ? 'full-bar' : pct >= 80 ? 'warn-bar' : ''
+  const trTotal = Number(tr.total || 0)
+  const trDone = Number(tr.translated || 0)
+  const trPending = Number(tr.pending || 0)
+  const trPct = trTotal > 0 ? Math.min(100, Math.round((trDone / trTotal) * 100)) : 100
+  const trBadge = tr.running
+    ? badge('批量翻译中…', 'blue')
+    : trPending === 0 && trTotal > 0
+      ? badge('已全部翻译', 'ok')
+      : trPending > 0
+        ? badge('待译 ' + fmtNum(trPending) + ' 条', 'amber')
+        : badge('无需翻译')
   const history = ai.history || []
   const recent = ai.recent || []
   const modeLabel = cfg.mode === 'relay' ? '本机 Magpie 中继' : '独立直连 API'
@@ -1472,6 +1495,16 @@ function settingsUsageHtml() {
       <div class="stat-box"><span>输出 Token</span><strong>${fmtNum(ai.outputTokens)}</strong></div>
     </div>
     ${ai.missing ? '<p class="field-hint">注：今日有 ' + ai.missing + ' 次请求未返回 Token 明细。</p>' : ''}
+    <div class="translate-box">
+      <div class="row"><b>标题中文翻译 · 持久化</b>${trBadge}</div>
+      <div class="row"><span>已译 ${fmtNum(trDone)} / ${fmtNum(trTotal)} 条（${trPct}%）</span><span>今日翻译 ${ai.translateCalls || 0} 次 · ${fmtNum(ai.translateTokens || 0)} Token</span></div>
+      <progress class="quota-meter" max="100" value="${trPct}" aria-label="标题翻译进度 ${trPct}%"></progress>
+      <div class="translate-actions">
+        <span class="field-hint mt-0">${cfg.autoTranslateTitles === false ? '当前为手动模式' : '巡检后自动批量翻译新增，不占用深度分析日额度'}</span>
+        <button type="button" id="btn-translate-titles" ${!ai.model || ai.relayOnline === false || tr.running || trPending === 0 ? 'disabled' : ''}>${tr.running ? '翻译进行中…' : '立即翻译未译标题'}</button>
+      </div>
+      ${tr.lastError ? '<p class="error mt-8">' + esc(tr.lastError) + '</p>' : ''}
+    </div>
     <h3 class="mt-16">近 7 天用量统计 · UTC</h3>
     ${
       history.length
@@ -1489,7 +1522,7 @@ function settingsUsageHtml() {
         ? `<div class="table-scroll"><table class="usage-table"><thead><tr><th>时间</th><th>文档</th><th class="num">Token</th></tr></thead><tbody>${recent
             .map(
               (r) =>
-                `<tr><td>${date(r.created)}</td><td>${esc(r.ref || (r.vid ? '#' + r.vid : '—'))}</td><td class="num">${fmtNum(r.tokens)}</td></tr>`,
+                `<tr><td>${date(r.created)}</td><td>${esc(r.kind === 'translate' ? (r.ref ? '标题翻译 · ' + r.ref : '批量标题翻译') : r.ref || (r.vid ? '#' + r.vid : '—'))}</td><td class="num">${fmtNum(r.tokens)}</td></tr>`,
             )
             .join('')}</tbody></table></div>`
         : '<p>暂无调用明细。</p>'
@@ -1527,6 +1560,7 @@ function readSettingsDraft() {
     maxTokens: rawMax === '' ? null : Number(rawMax),
     callsPerDay: rawCalls === '' ? 0 : Number(rawCalls),
     autoAnalyze: !!$('#cfg-auto-analyze')?.checked,
+    autoTranslateTitles: !!$('#cfg-auto-translate')?.checked,
   }
 }
 function renderModelChips(selectedModel) {
@@ -1658,6 +1692,10 @@ function renderSettings(force = false) {
         <input type="checkbox" id="cfg-auto-analyze" ${cfg.autoAnalyze === false ? '' : 'checked'} />
         <span><b>新法规 / 情报自动进入分析队列</b><small>关闭后，每日巡检发现新变更时不再自动消耗额度，仅在详情页点击「分析本版」时执行。</small></span>
       </label>
+      <label class="switch-row">
+        <input type="checkbox" id="cfg-auto-translate" ${cfg.autoTranslateTitles === false ? '' : 'checked'} />
+        <span><b>巡检后自动批量翻译外文标题</b><small>复用当前模型并注入法规/新闻/论文语境，译文持久化保存，不占用深度分析日额度。</small></span>
+      </label>
       <div class="settings-actions">
         <button type="submit" class="primary" id="btn-save-settings" ${settingsBusy ? 'disabled' : ''}>保存并立即生效</button>
         <button type="button" id="btn-test-settings" ${settingsBusy ? 'disabled' : ''}>测试连通性</button>
@@ -1758,7 +1796,7 @@ function renderSummary() {
 }
 function schedulePoll() {
   clearTimeout(pollTimer)
-  const active = !!(state?.patrol?.active || state?.busy)
+  const active = !!(state?.patrol?.active || state?.busy || state?.translation?.running)
   const delay = active ? 1500 : 6500
   pollTimer = setTimeout(async () => {
     if (!document.hidden) {
@@ -1785,8 +1823,10 @@ function syncClockTicker() {
 async function refresh() {
   const next = await api('state')
   if (state === next || JSON.stringify(state) === JSON.stringify(next)) return
+  const prevTranslated = state?.translation?.translated
   const changed =
     JSON.stringify(next.jobs) !== JSON.stringify(state?.jobs) || next.ai.relayOnline !== state?.ai.relayOnline
+  const translationsChanged = prevTranslated !== undefined && next.translation?.translated !== prevTranslated
   const previous = state?.docs.find((d) => d.id === selected)
   const updated = next.docs.find((d) => d.id === selected)
   const tracked =
@@ -1797,6 +1837,7 @@ async function refresh() {
   const metaChanged =
     updated &&
     (previous?.bases !== updated.bases ||
+      previous?.titleZh !== updated.titleZh ||
       JSON.stringify(previous?.domains || []) !== JSON.stringify(updated.domains || []))
   const first = !state
   const nextActive = !!next.patrol?.active
@@ -1843,8 +1884,14 @@ async function refresh() {
       : ai.relayOnline
         ? 'Magpie 在线 · '
         : 'Magpie 离线 · '
+  const tr = state.translation || {}
+  const trNote = tr.running
+    ? ' · 标题翻译中 ' + fmtNum(tr.translated || 0) + '/' + fmtNum(tr.total || 0)
+    : tr.pending > 0 && ai.model
+      ? ' · 待译标题 ' + fmtNum(tr.pending)
+      : ''
   $('#model').textContent = ai.model
-    ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + ai.limit
+    ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + ai.limit + trNote
     : 'AI 未配置'
   renderSummary()
   if (desk()) {
@@ -1860,6 +1907,8 @@ async function refresh() {
         $('.tracking').outerHTML = fileLinks(doc)
         if (open) $('.tracking details')?.setAttribute('open', '')
       }
+    } else if (translationsChanged && selected && selected === doc?.id && tab === 'impact') {
+      render(true)
     }
   } else other()
   syncClockTicker()
@@ -2221,6 +2270,36 @@ document.addEventListener('click', async (e) => {
     toast('已加入 AI 分析队列', 'ok')
     return
   }
+  if (b.id === 'translate-title') {
+    const id = doc?.id
+    if (!id) return
+    b.disabled = true
+    const origLabel = b.textContent
+    b.textContent = '翻译中…'
+    try {
+      const res = await api('action', { type: 'translate-title', id })
+      await refresh()
+      if (doc?.id === id) await choose(id, true)
+      toast(res.skipped ? '当前标题无需翻译' : '标题已翻译并持久化保存', 'ok')
+    } finally {
+      if (b.isConnected) {
+        b.disabled = false
+        b.textContent = origLabel
+      }
+    }
+    return
+  }
+  if (b.id === 'btn-translate-titles') {
+    b.disabled = true
+    try {
+      await act({ type: 'translate-titles' })
+      schedulePoll()
+      toast('已开始后台批量翻译未译标题', 'ok')
+    } finally {
+      if (b.isConnected && !state?.translation?.running) b.disabled = false
+    }
+    return
+  }
   if (a.cfgMode) {
     if (a.cfgMode === settingsMode) return
     const prevMode = settingsMode
@@ -2232,6 +2311,7 @@ document.addEventListener('click', async (e) => {
     if ($('#cfg-max-tokens')) $('#cfg-max-tokens').value = draft.maxTokens ?? ''
     if ($('#cfg-calls-per-day')) $('#cfg-calls-per-day').value = draft.callsPerDay
     if ($('#cfg-auto-analyze')) $('#cfg-auto-analyze').checked = draft.autoAnalyze
+    if ($('#cfg-auto-translate')) $('#cfg-auto-translate').checked = draft.autoTranslateTitles
     if (a.cfgMode === 'direct' && prevMode === 'direct') {
       if ($('#cfg-base-url') && draft.baseUrl) $('#cfg-base-url').value = draft.baseUrl
       if ($('#cfg-api') && draft.api) $('#cfg-api').value = draft.api

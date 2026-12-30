@@ -1,11 +1,14 @@
 import { plan } from './intel.js'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { parseDomains } from './equipment.js'
 import { sources, download } from './sources.js'
 import { collectFiles } from './references.js'
 import { saveEvidence } from './tracking.js'
 import { analyze, stats } from './agent.js'
 import { now } from './store.js'
-import { relayOnline } from './relay.js'
+import { configuredModel, relayOnline } from './relay.js'
+import { loadAiConfig } from './settings.js'
+import { pendingTitles, titleHash, translateBatch, translateVersionTitle, translationCounts } from './translate.js'
 
 const minute = 60000
 const MAX_STORED_FINDINGS = 60
@@ -91,6 +94,99 @@ export function createRunner(store, get = download, sourceMap = sources) {
   const bump = () => {
     version++
   }
+  let translating = false,
+    backoffUntil = 0,
+    failures = 0,
+    lastError = '',
+    lastRunAt = null,
+    lastBatchCount = 0
+  const failedCooldown = new Map()
+
+  function translationStatus(titles = undefined) {
+    return {
+      running: translating,
+      ...translationCounts(store, titles),
+      lastError,
+      lastRunAt,
+      lastBatchCount,
+      autoTranslateTitles: loadAiConfig(store).autoTranslateTitles,
+    }
+  }
+  function canTranslate(force) {
+    return configuredModel(store) && relayOnline(store) !== false &&
+      (force || (loadAiConfig(store).autoTranslateTitles && Date.now() >= backoffUntil))
+  }
+  async function translateTitles({ force = false, drain = true, batchSize = 20 } = {}) {
+    if (!canTranslate(force)) return
+    if (force) {
+      backoffUntil = 0
+      failures = 0
+      failedCooldown.clear()
+    }
+    if (translating) return
+    const attempted = new Set()
+    try {
+      while (canTranslate(force)) {
+        const time = Date.now()
+        for (const [hash, expires] of failedCooldown) if (expires <= time) failedCooldown.delete(hash)
+        const exclude = new Set([...failedCooldown.keys(), ...attempted])
+        const items = pendingTitles(store, batchSize, exclude)
+        if (!items.length) break
+        for (const item of items) attempted.add(item.hash)
+        translating = true
+        lastRunAt = now()
+        lastBatchCount = 0
+        bump()
+        let result
+        try {
+          result = await translateBatch(store, items)
+        } catch (e) {
+          if (e.batchContentError) {
+            const until = Date.now() + 30 * minute
+            for (const item of items) failedCooldown.set(item.hash, until)
+            lastError = e.message
+            bump()
+            if (!drain) break
+            await sleep(250)
+            continue
+          }
+          throw e
+        }
+        lastBatchCount = result.translated
+        for (const hash of result.failedHashes) failedCooldown.set(hash, Date.now() + 30 * minute)
+        if (result.translated > 0) {
+          failures = 0
+          backoffUntil = 0
+        }
+        lastError = result.failedHashes.length ? `${result.failedHashes.length} 个标题翻译缺失或无效` : ''
+        bump()
+        if (!drain) break
+        await sleep(250)
+      }
+    } catch (e) {
+      if (relayOnline(store) !== false) {
+        lastError = e.message
+        failures++
+        backoffUntil = Date.now() + Math.min(minute * 2 ** (failures - 1), 15 * minute)
+      }
+      bump()
+    } finally {
+      if (translating) {
+        translating = false
+        bump()
+      }
+    }
+  }
+  async function translateOne(id) {
+    const row = one('SELECT title FROM version WHERE id=?', id)
+    try {
+      return await translateVersionTitle(store, id)
+    } finally {
+      if (row) failedCooldown.delete(titleHash(row.title))
+      bump()
+    }
+  }
+
   const interval = Number(process.env.INTERVAL_HOURS || 24)
   if (!Number.isFinite(interval) || interval < 1 || interval > 720)
     throw Error('INTERVAL_HOURS 应在 1–720 之间')
@@ -368,6 +464,8 @@ export function createRunner(store, get = download, sourceMap = sources) {
         activePatrol = null
         busy = ''
         bump()
+        if (loadAiConfig(store).autoTranslateTitles)
+          void translateTitles({ force: false, drain: true }).catch(() => {})
       }
     }
     return true
@@ -540,6 +638,9 @@ export function createRunner(store, get = download, sourceMap = sources) {
     work,
     track,
     patrolStatus,
+    translationStatus,
+    translateTitles,
+    translateOne,
     interval,
     get busy() {
       return busy

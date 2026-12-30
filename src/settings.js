@@ -142,6 +142,7 @@ export function loadAiConfig(store) {
   const envMaxTokens = parseIntOpt(process.env.AI_MAX_TOKENS?.trim(), 256, 8192, null)
   const envCallsPerDay = parseIntOpt(process.env.AI_CALLS_PER_DAY?.trim(), 0, 500, 20)
   const envAutoAnalyze = process.env.AI_AUTO_ANALYZE !== '0'
+  const envAutoTranslate = process.env.AI_AUTO_TRANSLATE !== '0'
   const envApiKey = process.env.AI_API_KEY || ''
 
   const saved = readRow(store)
@@ -163,6 +164,7 @@ export function loadAiConfig(store) {
     ? parseIntOpt(d.callsPerDay, 0, 500, envCallsPerDay)
     : envCallsPerDay
   const autoAnalyze = typeof d.autoAnalyze === 'boolean' ? d.autoAnalyze : envAutoAnalyze
+  const autoTranslateTitles = typeof d.autoTranslateTitles === 'boolean' ? d.autoTranslateTitles : envAutoTranslate
 
   let apiKey = ''
   let apiKeySource = 'none'
@@ -195,6 +197,7 @@ export function loadAiConfig(store) {
     maxTokens,
     callsPerDay,
     autoAnalyze,
+    autoTranslateTitles,
     customized: !!saved,
     updated: saved?.updated || '',
     publicOnly: process.env.PUBLIC_SOURCES_ONLY === '1',
@@ -215,6 +218,7 @@ export function publicAiSettings(store, relayStatus) {
     maxTokens: cfg.maxTokens,
     callsPerDay: cfg.callsPerDay,
     autoAnalyze: cfg.autoAnalyze,
+    autoTranslateTitles: cfg.autoTranslateTitles,
     hasApiKey: cfg.hasApiKey,
     apiKeyMask: cfg.apiKeyMask,
     apiKeySource: cfg.apiKeySource,
@@ -280,6 +284,10 @@ export function resolveDraftConfig(store, draft = {}) {
   }
 
   const autoAnalyze = Object.hasOwn(draft, 'autoAnalyze') ? Boolean(draft.autoAnalyze) : base.autoAnalyze
+  const autoTranslateTitles = Object.hasOwn(draft, 'autoTranslateTitles')
+    ? draft.autoTranslateTitles
+    : base.autoTranslateTitles
+  if (typeof autoTranslateTitles !== 'boolean') throw Error('自动翻译标题设置须为布尔值')
 
   let apiKey = base.apiKey
   if (typeof draft.apiKey === 'string' && draft.apiKey.trim()) {
@@ -300,6 +308,7 @@ export function resolveDraftConfig(store, draft = {}) {
     maxTokens,
     callsPerDay,
     autoAnalyze,
+    autoTranslateTitles,
     apiKey,
     hasApiKey: !!apiKey,
   }
@@ -329,6 +338,7 @@ export function saveAiSettings(store, input = {}) {
     maxTokens: resolved.maxTokens,
     callsPerDay: resolved.callsPerDay,
     autoAnalyze: resolved.autoAnalyze,
+    autoTranslateTitles: resolved.autoTranslateTitles,
     apiKeyEnc,
     apiKeyCleared,
   }

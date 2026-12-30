@@ -27,7 +27,7 @@ const schema = compile(
     ),
   }),
 )
-function buildModelDef(cfg, maxTokens) {
+export function buildModelDef(cfg, maxTokens) {
   const url = new URL(cfg.mode === 'relay' ? 'http://127.0.0.1/v1' : validateAiBaseUrl(cfg.baseUrl))
   return {
     id: cfg.model,
@@ -51,7 +51,7 @@ function buildModelDef(cfg, maxTokens) {
         : { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: !!cfg.reasoning },
   }
 }
-function sanitizeError(msg, secret) {
+export function sanitizeError(msg, secret) {
   let out = String(msg || '请求失败').replace(/\s+/g, ' ').trim()
   if (secret && secret.length >= 4) out = out.replaceAll(secret, '[REDACTED]')
   return out.slice(0, 220)
@@ -63,7 +63,12 @@ export function stats(store) {
   const daily = store.one(
     `SELECT count(*) calls, coalesce(sum(tokens),0) tokens,
       coalesce(sum(input),0) inputTokens, coalesce(sum(output),0) outputTokens,
-      count(*)-count(input) missing FROM usage WHERE created>=?`,
+      count(*)-count(input) missing FROM usage WHERE created>=? AND coalesce(kind,'analysis')='analysis'`,
+    today,
+  )
+  const translations = store.one(
+    `SELECT count(*) translateCalls, coalesce(sum(tokens),0) translateTokens
+      FROM usage WHERE created>=? AND kind='translate'`,
     today,
   )
   const history = store.all(
@@ -74,12 +79,13 @@ export function stats(store) {
     since,
   )
   const recent = store.all(
-    `SELECT u.id, u.created, u.vid, v.ref, u.tokens, u.input, u.output
+    `SELECT u.id, u.created, u.vid, v.ref, u.tokens, u.input, u.output, u.kind
       FROM usage u LEFT JOIN version v ON v.id=u.vid
       ORDER BY u.id DESC LIMIT 10`,
   )
   return {
     ...daily,
+    ...translations,
     limit: cfg.callsPerDay,
     model: configuredModel(store),
     mode: cfg.mode,
@@ -377,7 +383,7 @@ export async function analyze(store, doc) {
       const { calls, limit } = stats(store)
       if (calls >= limit) throw Error('今日调用额度已用完')
       const transport = modelTransport(store, cfg)
-      receipt = store.exec('INSERT INTO usage(created,vid) VALUES (?,?)', now(), doc.id).lastInsertRowid
+      receipt = store.exec("INSERT INTO usage(created,vid,kind) VALUES (?,?,'analysis')", now(), doc.id).lastInsertRowid
       const streamFn = api === 'openai-responses' ? streamResponses : streamCompletions
       return streamFn(m, ctx, {
         ...opts,
