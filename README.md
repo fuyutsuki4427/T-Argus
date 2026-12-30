@@ -57,7 +57,8 @@ if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -D
 | AI_API、AI_BASE_URL、AI_MODEL、AI_API_KEY | 需要支持流式输出和工具调用的端点。AI_API 支持 openai-completions（默认）或 openai-responses。地址填到 /v1 或供应商指定的 API 根路径。留空地址默认使用 https://api.openai.com/v1 。直连时同时提供模型名和密钥。 |
 | AI_RELAY_DIR | 可选。指定通过 SSH 接入 Magpie 的只读 Unix 套接字目录，由独立运维脚本提供短期 session.json 和对应套接字。配置后由本机注入模型密钥，云端仅使用专用连接。离线可排队，恢复后继续。 |
 | AI_REASONING | 可选思考强度。留空沿用服务端默认；可显式指定 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`。开启高思考强度时建议同步调高 `AI_MAX_TOKENS`。 |
-| AI_CALLS_PER_DAY、AI_MAX_TOKENS | 按 UTC 日统计，默认最多 20 次请求，包括失败和手动分析。设 0 可暂停执行。每次分析最多 5 轮（含 1 次会话内引文/格式自纠）。单轮输出上限默认 1200，含已归档官方文件时默认 4096，显式设置 AI_MAX_TOKENS 可统一指定，最高 8192。请求上限并非货币封顶，建议同时设置供应商侧消费限额。 |
+| AI_CALLS_PER_DAY、AI_MAX_TOKENS、AI_AUTO_ANALYZE | 按 UTC 日统计，默认最多 20 次请求，包括失败和手动分析。设 0 可暂停执行。每次分析最多 5 轮（含 1 次会话内引文/格式自纠）。单轮输出上限默认 1200，含已归档官方文件时默认 4096，显式设置 AI_MAX_TOKENS 可统一指定，最高 8192。`AI_AUTO_ANALYZE=0` 可关闭新采集条目自动入队，仅保留详情页手动分析。请求上限并非货币封顶，建议同时设置供应商侧消费限额。 |
+| 网页端「系统设置」 | 顶部导航新增「系统设置」页面，支持在线切换本机 Magpie 中继 / 独立直连 API、填写 API 地址、AES-256-GCM 加密保存 API Key（主密钥存放在 `DATA_DIR/.settings-key`，不进入数据库备份）、拉取模型列表、配置协议/思考强度/最大输出/自动分析开关/每日请求上限、一键测试真实流式响应与 `read` 工具调用，并查看今日与近 7 天 UTC 请求及 Token 用量统计。保存后立即生效，也可一键恢复环境变量默认。 |
 | WEBHOOK_URL | 可接收通用 JSON 的 HTTPS 地址。通知独立于 AI，发送 id、source、ref、kind、title、event、sha、url、topics。接收端按 Idempotency-Key 去重，2xx 确认。失败最多共尝试 3 次，耗尽后可在运行记录重试。不直接兼容所有聊天机器人。 |
 | WTO_QUERY | [ePing 公开检索](https://eping.wto.org/en/Search)，默认 freeText=tractor，仅使用 freeText，旧的 WTO_API_KEY 不再读取。每页 100 条，超过 5000 条报错。检索「农林相关通报」可优先查看含农林关键词的结果。「适用性待核」可能包含道路牵引车。 |
 | ISO_DATASET | 默认 0，读取四个 ISO 官方目录。1 使用旧版 Open Data 全量元数据，下载在本机受限。两种模式的范围和字段不同，切换可能导致批量新增或变更，建议先用独立数据目录测试。 |

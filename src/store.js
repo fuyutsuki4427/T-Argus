@@ -7,6 +7,7 @@ import { sources } from './sources.js'
 import { hash, compare, hints } from './content.js'
 import { trackingSchema, registerTracking, backfill, regulationInfo } from './tracking.js'
 import { configuredModel } from './relay.js'
+import { loadAiConfig } from './settings.js'
 
 export const now = () => new Date().toISOString()
 const localOnly = (source, key) => source === 'OECD' && key === 'amendments'
@@ -34,6 +35,8 @@ export function openStore(dir) {
       vid INTEGER PRIMARY KEY,created TEXT,model TEXT,report TEXT);
     CREATE TABLE IF NOT EXISTS usage(
       id INTEGER PRIMARY KEY,created TEXT,vid INTEGER,tokens INTEGER DEFAULT 0,input INTEGER,output INTEGER);
+    CREATE TABLE IF NOT EXISTS setting(
+      key TEXT PRIMARY KEY,value TEXT NOT NULL,updated TEXT NOT NULL);
     UPDATE run SET ended=datetime('now'),error='进程中断' WHERE ended IS NULL;
     UPDATE feed SET status='运行中断',due=0 WHERE status='采集中';
     UPDATE job SET status='等待' WHERE status='处理中';
@@ -88,7 +91,8 @@ export function openStore(dir) {
       const intel = sources[source]?.intel
       const eligible = !intel || indexStory({ all, one, exec }, id, source, d)
       if (!baseline && eligible) {
-        if (configuredModel() && !d.pending && !localOnly(source, d.key))
+        const aiCfg = loadAiConfig(storeRef)
+        if (aiCfg.autoAnalyze && configuredModel(storeRef) && !d.pending && !localOnly(source, d.key))
           queue(id, 'AI')
         if (process.env.WEBHOOK_URL) queue(id, '通知')
       }
@@ -139,5 +143,6 @@ export function openStore(dir) {
       jobs: all('SELECT kind,status,detail FROM job WHERE vid=?', id),
     }
   }
-  return { db, all, one, exec, latest, save, detail, queue }
+  const storeRef = { dir, db, all, one, exec, latest, save, detail, queue }
+  return storeRef
 }

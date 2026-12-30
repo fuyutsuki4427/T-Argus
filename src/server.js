@@ -4,12 +4,13 @@ import { readFileSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { openStore } from './store.js'
 import { sources } from './sources.js'
-import { stats } from './agent.js'
+import { stats, fetchModels, testAiConnection } from './agent.js'
 import { createRunner } from './runner.js'
 import { hash } from './content.js'
 import { timing } from './timeline.js'
 import { password } from './password.js'
-import { relayOnline } from './relay.js'
+import { relayHeartbeat, relayOnline } from './relay.js'
+import { publicAiSettings, resetAiSettings, saveAiSettings } from './settings.js'
 
 const host = process.env.HOST || '127.0.0.1',
   port = Number(process.env.PORT || 4317)
@@ -51,6 +52,7 @@ const store = openStore(process.env.DATA_DIR || 'data')
 const { all, one, exec } = store
 const runner = createRunner(store)
 const started = Date.now()
+let testingAi = false
 
 function state() {
   return {
@@ -87,6 +89,7 @@ function state() {
     busy: runner.busy,
     interval: runner.interval,
     ai: stats(store),
+    settings: publicAiSettings(store, relayHeartbeat()),
     webhook: !!process.env.WEBHOOK_URL,
   }
 }
@@ -143,7 +146,10 @@ async function handle(req, res) {
         new Date().toISOString().slice(0, 10) +
         '-' +
         one('SELECT total_changes() n').n +
-        '-' + String(relayOnline()) +
+        '-' +
+        String(relayOnline(store)) +
+        '-' +
+        String(relayHeartbeat()) +
         '"'
       res.setHeader('ETag', tag)
       if (req.headers['if-none-match'] === tag) {
@@ -175,7 +181,12 @@ async function handle(req, res) {
       return res.end(row.bytes)
     }
   }
-  if (req.method === 'POST' && url === '/api/action') {
+  if (
+    req.method === 'POST' &&
+    ['/api/action', '/api/settings', '/api/settings/reset', '/api/settings/models', '/api/settings/test'].includes(
+      url,
+    )
+  ) {
     if (
       req.headers['x-argus'] !== '1' ||
       req.headers['content-type'] !== 'application/json' ||
@@ -190,12 +201,49 @@ async function handle(req, res) {
       raw += chunk
       if (raw.length > 8000) return send(413, '请求过长')
     }
-    let action
+    let body
     try {
-      action = JSON.parse(raw)
+      body = raw ? JSON.parse(raw) : {}
     } catch {
       return send(400, '格式错误')
     }
+    if (url === '/api/settings') {
+      try {
+        saveAiSettings(store, body)
+      } catch (e) {
+        return send(400, e.message || '参数无效')
+      }
+      const ai = stats(store)
+      if (ai.model && ai.calls < ai.limit && ai.relayOnline !== false) background(runner.work())
+      return send(200, { ok: true, settings: publicAiSettings(store, relayHeartbeat()), ai })
+    }
+    if (url === '/api/settings/reset') {
+      resetAiSettings(store)
+      const ai = stats(store)
+      if (ai.model && ai.calls < ai.limit && ai.relayOnline !== false) background(runner.work())
+      return send(200, { ok: true, settings: publicAiSettings(store, relayHeartbeat()), ai })
+    }
+    if (url === '/api/settings/models') {
+      try {
+        const result = await fetchModels(store, body)
+        return send(200, { ok: true, ...result })
+      } catch (e) {
+        return send(e.statusCode || 400, e.message || '获取模型列表失败')
+      }
+    }
+    if (url === '/api/settings/test') {
+      if (testingAi) return send(409, '已有连通性测试正在进行，请稍候')
+      testingAi = true
+      try {
+        const result = await testAiConnection(store, body)
+        return send(200, result)
+      } catch (e) {
+        return send(e.statusCode || 400, e.message || '连通性测试失败')
+      } finally {
+        testingAi = false
+      }
+    }
+    const action = body
     const { type, source, id, memo, enabled } = action || {}
     if (
       type === 'decide' &&

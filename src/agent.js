@@ -4,7 +4,8 @@ import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/ope
 import { streamSimple as streamResponses } from '@earendil-works/pi-ai/api/openai-responses'
 import { now } from './store.js'
 import { readLines, fileIndex, evidencePage } from './reading.js'
-import { configuredModel, modelTransport, relayOnline } from './relay.js'
+import { configuredModel, directAiFetch, modelTransport, relayHeartbeat, relayOnline } from './relay.js'
+import { loadAiConfig, resolveDraftConfig, validateAiBaseUrl } from './settings.js'
 
 const field = str({ minLength: 1, maxLength: 1200 })
 const schema = compile(
@@ -26,18 +27,70 @@ const schema = compile(
     ),
   }),
 )
-const integer = (s, fallback) =>
-  Number.isSafeInteger(Number(s)) && Number(s) >= 0 ? Number(s) : fallback
+function buildModelDef(cfg, maxTokens) {
+  const url = new URL(cfg.mode === 'relay' ? 'http://127.0.0.1/v1' : validateAiBaseUrl(cfg.baseUrl))
+  return {
+    id: cfg.model,
+    name: cfg.model,
+    provider: 'argus',
+    api: cfg.api,
+    baseUrl: url.href.replace(/\/$/, ''),
+    input: ['text'],
+    reasoning: !!cfg.reasoning,
+    ...(cfg.reasoning ? { thinkingLevelMap: { off: 'none', xhigh: 'xhigh' } } : {}),
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 32768,
+    maxTokens,
+    compat:
+      cfg.api === 'openai-responses'
+        ? {
+            supportsDeveloperRole: false,
+            promptCacheKeyMode: 'disabled',
+            supportsLongCacheRetention: false,
+          }
+        : { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: !!cfg.reasoning },
+  }
+}
+function sanitizeError(msg, secret) {
+  let out = String(msg || '请求失败').replace(/\s+/g, ' ').trim()
+  if (secret && secret.length >= 4) out = out.replaceAll(secret, '[REDACTED]')
+  return out.slice(0, 220)
+}
 export function stats(store) {
+  const cfg = loadAiConfig(store)
+  const today = now().slice(0, 10)
+  const since = new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10)
   const daily = store.one(
-    'SELECT count(*) calls,coalesce(sum(tokens),0) tokens,count(*)-count(input) missing FROM usage WHERE created>=?',
-    now().slice(0, 10),
+    `SELECT count(*) calls, coalesce(sum(tokens),0) tokens,
+      coalesce(sum(input),0) inputTokens, coalesce(sum(output),0) outputTokens,
+      count(*)-count(input) missing FROM usage WHERE created>=?`,
+    today,
+  )
+  const history = store.all(
+    `SELECT substr(created,1,10) day, count(*) calls, coalesce(sum(tokens),0) tokens,
+      coalesce(sum(input),0) input, coalesce(sum(output),0) output,
+      count(*)-count(input) missing
+      FROM usage WHERE created>=? GROUP BY day ORDER BY day DESC`,
+    since,
+  )
+  const recent = store.all(
+    `SELECT u.id, u.created, u.vid, v.ref, u.tokens, u.input, u.output
+      FROM usage u LEFT JOIN version v ON v.id=u.vid
+      ORDER BY u.id DESC LIMIT 10`,
   )
   return {
     ...daily,
-    limit: integer(process.env.AI_CALLS_PER_DAY, 20),
-    model: configuredModel(),
-    relayOnline: relayOnline(),
+    limit: cfg.callsPerDay,
+    model: configuredModel(store),
+    mode: cfg.mode,
+    api: cfg.api,
+    reasoning: cfg.reasoning,
+    maxTokens: cfg.maxTokens,
+    autoAnalyze: cfg.autoAnalyze,
+    relayAvailable: cfg.relayAvailable,
+    relayOnline: relayOnline(store),
+    history,
+    recent,
   }
 }
 export function verify(report, doc, leads = {}) {
@@ -66,56 +119,179 @@ export function verify(report, doc, leads = {}) {
     throw Error('缺少通报附件正文引文，请用 read 核对附件')
   return { ...report, evidence }
 }
-function resolveApi() {
-  const raw = (process.env.AI_API || 'openai-completions').trim().toLowerCase()
-  if (raw === 'openai-completions' || raw === 'completions') return 'openai-completions'
-  if (raw === 'openai-responses' || raw === 'responses') return 'openai-responses'
-  throw Error('模型协议 AI_API 仅支持 openai-completions 或 openai-responses')
+export async function fetchModels(store, draft = {}) {
+  const cfg = resolveDraftConfig(store, draft)
+  if (cfg.mode === 'relay') {
+    return {
+      models: cfg.model ? [cfg.model] : [],
+      note: '当前为本机 Magpie 中继模式，模型由本机桥接配置锁定',
+    }
+  }
+  const baseUrl = validateAiBaseUrl(cfg.baseUrl)
+  const headers = { Accept: 'application/json' }
+  if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey
+  let res
+  try {
+    res = await directAiFetch(baseUrl + '/models', {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(12000),
+    })
+  } catch (e) {
+    const err = Error('获取模型列表失败：' + sanitizeError(e.message, cfg.apiKey))
+    err.statusCode = 502
+    throw err
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    const err = Error('模型接口返回 HTTP ' + res.status + '，请检查地址与 API Key')
+    err.statusCode = 502
+    throw err
+  }
+  let payload
+  try {
+    payload = await res.json()
+  } catch {
+    const err = Error('模型接口未返回有效的 JSON')
+    err.statusCode = 502
+    throw err
+  }
+  const rawList = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload?.models)
+      ? payload.models
+      : []
+  const models = [
+    ...new Set(
+      rawList
+        .map((item) => (typeof item === 'string' ? item : item?.id || item?.name || ''))
+        .map((s) => String(s).trim())
+        .filter((s) => s && s.length <= 200),
+    ),
+  ]
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 500)
+  return { models }
 }
-function resolveReasoning() {
-  const raw = (process.env.AI_REASONING || '').trim().toLowerCase()
-  if (!raw) return ''
-  if (raw === 'none') return 'off'
-  if (['off', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(raw)) return raw
-  throw Error('模型思考强度 AI_REASONING 仅支持 off/minimal/low/medium/high/xhigh')
+export async function testAiConnection(store, draft = {}) {
+  const cfg = resolveDraftConfig(store, draft)
+  if (!cfg.model) throw Error('请先填写模型名称')
+  if (cfg.mode === 'relay') {
+    if (!relayHeartbeat()) {
+      const err = Error('本机 Magpie 中继当前离线，请确认电脑已开机并启动 Magpie')
+      err.statusCode = 502
+      throw err
+    }
+  } else if (!cfg.apiKey) {
+    throw Error('请先填写或保存 API Key')
+  }
+  const maxTokens = Math.min(cfg.maxTokens || 512, 1024)
+  const model = buildModelDef(cfg, maxTokens)
+  const sampleLine = 'T-Argus connectivity probe'
+  let reads = 0
+  let requests = 0
+  let totalInput = 0
+  let totalOutput = 0
+  let totalTokens = 0
+  const read = {
+    name: 'read',
+    label: '读取证据',
+    description: '按行读取测试文本。',
+    parameters: obj({
+      version: oneOf(['current']),
+      start: int({ minimum: 1 }),
+      offset: opt(int({ minimum: 0 })),
+      keyword: str({ maxLength: 80 }),
+    }),
+    async execute() {
+      if (++reads > 2) throw Error('已达测试读取上限')
+      return {
+        content: [{ type: 'text', text: 'L1 | ' + sampleLine }],
+        details: { version: 'current', start: 1 },
+      }
+    },
+  }
+  const started = Date.now()
+  const agent = new Agent({
+    initialState: {
+      model,
+      tools: [read],
+      systemPrompt:
+        '你是连通性自检助手。请先调用一次 read 工具读取 version="current", start=1, keyword=""，拿到内容后仅回复简短的 OK。',
+    },
+    streamFn: (m, ctx, opts) => {
+      if (++requests > 3) throw Error('测试请求次数超限')
+      const transport = modelTransport(store, cfg)
+      const streamFn = cfg.api === 'openai-responses' ? streamResponses : streamCompletions
+      return streamFn(m, ctx, {
+        ...opts,
+        ...transport,
+        maxTokens,
+        ...(cfg.reasoning ? { reasoning: cfg.reasoning } : {}),
+        timeoutMs: 25000,
+        maxRetries: 0,
+      })
+    },
+  })
+  agent.subscribe((ev) => {
+    if (ev.type !== 'message_end' || ev.message.role !== 'assistant') return
+    const u = ev.message.usage
+    if (u?.totalTokens > 0) {
+      totalTokens += u.totalTokens
+      totalInput += u.input || 0
+      totalOutput += u.output || 0
+    }
+  })
+  const timer = setTimeout(() => agent.abort(), 30000)
+  try {
+    await agent.prompt('请执行连通性测试：调用 read 读取第 1 行并回复 OK。')
+    const last = agent.state.messages.at(-1)
+    if (last?.role === 'assistant' && last.stopReason === 'error' && last.errorMessage) {
+      const err = Error('模型返回错误：' + sanitizeError(last.errorMessage, cfg.apiKey))
+      err.statusCode = 502
+      throw err
+    }
+    if (last?.role !== 'assistant' || !['stop', 'length'].includes(last.stopReason)) {
+      const err = Error('模型未正常完成流式响应，请核对地址、协议与 Key')
+      err.statusCode = 502
+      throw err
+    }
+    const reply = last.content
+      .filter((c) => c.type === 'text')
+      .map((c) => c.text)
+      .join('')
+      .trim()
+      .replace(/^<think>[\s\S]*?<\/think>\s*/i, '')
+      .slice(0, 120)
+    return {
+      ok: true,
+      mode: cfg.mode,
+      api: cfg.api,
+      model: cfg.model,
+      latencyMs: Date.now() - started,
+      toolCallOk: reads > 0,
+      usage: { input: totalInput, output: totalOutput, total: totalTokens },
+      reply,
+    }
+  } catch (e) {
+    if (e.statusCode) throw e
+    const err = Error('连通性测试失败：' + sanitizeError(e.message, cfg.apiKey))
+    err.statusCode = 502
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
 }
 export async function analyze(store, doc) {
   if (doc.localOnly) throw Error('该资料仅供本地复核')
-  const { model: id } = stats(store)
+  const cfg = loadAiConfig(store)
+  const id = configuredModel(store)
   if (!id) throw Error('未配置模型')
-  const api = resolveApi()
-  const reasoning = resolveReasoning()
+  const api = cfg.api
+  const reasoning = cfg.reasoning
   const defaultTokens = doc.files?.length ? 4096 : 1200
-  const maxTokens = Math.max(
-    256,
-    Math.min(8192, integer(process.env.AI_MAX_TOKENS?.trim() || undefined, defaultTokens)),
-  )
-  const url = new URL(
-    process.env.AI_RELAY_DIR ? 'http://127.0.0.1/v1' : process.env.AI_BASE_URL || 'https://api.openai.com/v1',
-  )
-  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-    throw Error('模型服务须使用 HTTPS')
-  const model = {
-    id,
-    name: id,
-    provider: 'argus',
-    api,
-    baseUrl: url.href.replace(/\/$/, ''),
-    input: ['text'],
-    reasoning: !!reasoning,
-    ...(reasoning ? { thinkingLevelMap: { off: 'none', xhigh: 'xhigh' } } : {}),
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 32768,
-    maxTokens,
-    compat:
-      api === 'openai-responses'
-        ? {
-            supportsDeveloperRole: false,
-            promptCacheKeyMode: 'disabled',
-            supportsLongCacheRetention: false,
-          }
-        : { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: !!reasoning },
-  }
+  const maxTokens = Math.max(256, Math.min(8192, cfg.maxTokens ?? defaultTokens))
+  const model = buildModelDef({ ...cfg, model: id }, maxTokens)
   const docs = { current: doc.body.split('\n'), previous: doc.prior?.body.split('\n') || [] }
   const leads = {}
   const files = (doc.files || []).map((f, i) => {
@@ -200,7 +376,7 @@ export async function analyze(store, doc) {
       if (JSON.stringify(ctx).length > (doc.intel ? 26000 : 54000)) throw Error('达到单份分析上下文上限')
       const { calls, limit } = stats(store)
       if (calls >= limit) throw Error('今日调用额度已用完')
-      const transport = modelTransport()
+      const transport = modelTransport(store, cfg)
       receipt = store.exec('INSERT INTO usage(created,vid) VALUES (?,?)', now(), doc.id).lastInsertRowid
       const streamFn = api === 'openai-responses' ? streamResponses : streamCompletions
       return streamFn(m, ctx, {

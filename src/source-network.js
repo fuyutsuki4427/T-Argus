@@ -22,6 +22,10 @@ for (const [prefix, bits] of [
   ['224.0.0.0', 3],
 ]) reserved.addSubnet(prefix, bits)
 
+export function isReservedIp(ip) {
+  return reserved.check(ip, 'ipv4')
+}
+
 export function publicLookup(host, options, callback) {
   lookup(host, { family: 4, all: true }, (error, addresses) => {
     if (error) return callback(error)
@@ -32,7 +36,7 @@ export function publicLookup(host, options, callback) {
   })
 }
 
-const direct = new Agent({
+export const publicDispatcher = new Agent({
   connect: { lookup: publicLookup, family: 4, timeout: 20000 },
   connections: 3,
 })
@@ -44,7 +48,7 @@ export function fetchSource(input, options) {
     if (url.protocol !== 'https:' || url.port || url.username || url.password ||
         isIP(url.hostname) || !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(url.hostname))
       throw Error('仅允许公开 HTTPS 采集域名')
-    request.dispatcher = direct
+    request.dispatcher = publicDispatcher
   }
   return fetch(input, request)
 }

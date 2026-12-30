@@ -177,7 +177,7 @@ export function createRunner(store, get = download) {
       }
       exec("UPDATE job SET status='完成',detail='' WHERE id=?", job.id)
     } catch (e) {
-      if (job.kind === 'AI' && relayOnline() === false) {
+      if (job.kind === 'AI' && relayOnline(store) === false) {
         exec("UPDATE job SET status='等待',tries=?,due=0,detail='' WHERE id=?", job.tries, job.id)
         return
       }
