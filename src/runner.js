@@ -100,6 +100,15 @@ export function createRunner(store, get = download, sourceMap = sources) {
     lastError = '',
     lastRunAt = null,
     lastBatchCount = 0
+  let aiChain = Promise.resolve()
+  function withAiSlot(fn) {
+    const run = aiChain.then(fn, fn)
+    aiChain = run.then(
+      () => {},
+      () => {},
+    )
+    return run
+  }
   const failedCooldown = new Map()
 
   function translationStatus(titles = undefined) {
@@ -139,7 +148,11 @@ export function createRunner(store, get = download, sourceMap = sources) {
         bump()
         let result
         try {
-          result = await translateBatch(store, items)
+          result = await withAiSlot(async () => {
+            if (relayOnline(store) === false) return null
+            return translateBatch(store, items)
+          })
+          if (!result) break
         } catch (e) {
           if (e.batchContentError) {
             const until = Date.now() + 30 * minute
@@ -180,7 +193,7 @@ export function createRunner(store, get = download, sourceMap = sources) {
   async function translateOne(id) {
     const row = one('SELECT title FROM version WHERE id=?', id)
     try {
-      return await translateVersionTitle(store, id)
+      return await withAiSlot(() => translateVersionTitle(store, id))
     } finally {
       if (row) failedCooldown.delete(titleHash(row.title))
       bump()
@@ -575,7 +588,7 @@ export function createRunner(store, get = download, sourceMap = sources) {
       if (job.kind === 'AI') await track(job.vid)
       const doc = store.detail(job.vid)
       if (job.kind === 'AI') {
-        const report = await analyze(store, doc)
+        const report = await withAiSlot(() => analyze(store, doc))
         exec(
           'INSERT OR REPLACE INTO analysis VALUES (?,?,?,?)',
           doc.id,

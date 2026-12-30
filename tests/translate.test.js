@@ -412,3 +412,24 @@ test('batch errors stop the drain and force clears backoff', async (t) => {
   assert.equal(runner.translationStatus().pending, 0)
   assert.equal(runner.translationStatus().lastError, '')
 })
+
+test('manual and batch title translations serialize without overlapping model calls', async (t) => {
+  const { store } = makeStore(t)
+  let inflight = 0
+  let maxInflight = 0
+  const { baseUrl } = await mockAi(t, async (items) => {
+    inflight++
+    maxInflight = Math.max(maxInflight, inflight)
+    await new Promise((r) => setTimeout(r, 60))
+    inflight--
+    return JSON.stringify(Object.fromEntries(items.map(({ key }) => [key, '串行译文'])))
+  })
+  configure(t, store, baseUrl)
+  const first = store.save('EU', makeDoc('s1', 'Tractor braking standard'), true)
+  const second = store.save('EU', makeDoc('s2', 'Harvester safety rule'), true)
+  const runner = createRunner(store)
+  await Promise.all([runner.translateTitles({ batchSize: 1 }), runner.translateOne(first)])
+  assert.equal(maxInflight, 1)
+  assert.equal(store.detail(first).titleZh, '串行译文')
+  assert.equal(store.detail(second).titleZh, '串行译文')
+})
