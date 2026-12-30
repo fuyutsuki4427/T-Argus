@@ -111,25 +111,78 @@ let page = 'docs',
   patrolFindingsOpen = null,
   patrolShowAll = false,
   wasPatrolActive = false,
-  lastPatrolNoticeId = 0
+  lastPatrolNoticeId = 0,
+  feedsFilter = 'all'
 const viewState = {
-  docs: { query: '', source: '', scope: '', selected: undefined, scroll: 0 },
-  intel: { query: '', source: '', scope: '', selected: undefined, scroll: 0 },
+  docs: { query: '', source: '', scope: '', domain: '', selected: undefined, scroll: 0 },
+  intel: { query: '', source: '', scope: '', domain: '', selected: undefined, scroll: 0 },
+}
+const DOMAIN_META = {
+  tractor: { label: '拖拉机', cls: 'domain-tractor' },
+  harvester: { label: '收获机', cls: 'domain-harvester' },
+  implement: { label: '农机具', cls: 'domain-implement' },
+  general: { label: '综合农机', cls: 'domain-general' },
+}
+const DOMAIN_ORDER = ['tractor', 'harvester', 'implement']
+function domainList(d) {
+  const raw = Array.isArray(d?.domains) ? d.domains : []
+  return DOMAIN_ORDER.filter((id) => raw.includes(id))
+}
+function domainLabels(d) {
+  const list = domainList(d)
+  return list.length ? list.map((id) => DOMAIN_META[id].label) : [DOMAIN_META.general.label]
+}
+function domainBadgesHtml(d, clickable = false) {
+  const list = domainList(d)
+  const items = list.length ? list : ['general']
+  return (
+    '<span class="domain-badges">' +
+    items
+      .map((id) => {
+        const meta = DOMAIN_META[id] || DOMAIN_META.general
+        if (clickable) {
+          return (
+            '<button type="button" class="domain-badge ' +
+            meta.cls +
+            '" data-domain-pick="' +
+            id +
+            '" title="按「' +
+            meta.label +
+            '」筛选">' +
+            esc(meta.label) +
+            '</button>'
+          )
+        }
+        return '<span class="domain-badge ' + meta.cls + '">' + esc(meta.label) + '</span>'
+      })
+      .join('') +
+    '</span>'
+  )
+}
+function matchesDomain(d, selectedDomain) {
+  if (!selectedDomain) return true
+  const list = domainList(d)
+  if (selectedDomain === 'general') return list.length === 0
+  return list.includes(selectedDomain)
 }
 const fmtNum = (n) => Number(n || 0).toLocaleString('zh-CN')
 const titles = {
-  '02013R0167': '农林车辆型式批准与市场监管',
-  '02015R0208': '车辆功能安全要求',
-  '02015R0068': '车辆制动要求',
-  '02018R0985': '发动机排放与动力性能',
-  '02015R0504': '型式批准行政要求',
-  '02014R1322': '车辆结构与一般要求',
+  '02013R0167': '农林车辆型式批准与市场监管 · (EU) 167/2013',
+  '02015R0208': '车辆功能安全要求 · (EU) 2015/208',
+  '02015R0068': '车辆制动要求 · (EU) 2015/68',
+  '02018R0985': '发动机排放与动力性能 · (EU) 2018/985',
+  '02015R0504': '型式批准行政要求 · (EU) 2015/504',
+  '02014R1322': '车辆结构与一般要求 · (EU) 1322/2014',
+  '02023R1230': '欧盟机械法规（涵盖收获机与农机具）· (EU) 2023/1230',
+  '32023R1230': '欧盟机械法规（涵盖收获机与农机具）· (EU) 2023/1230',
+  '02025R0014': '非道路移动机械道路通行法规 · (EU) 2025/14',
+  '32025R0014': '非道路移动机械道路通行法规 · (EU) 2025/14',
+  '02016R1628': '非道路移动机械第五阶段排放法规 · (EU) 2016/1628',
+  '32016R1628': '非道路移动机械第五阶段排放法规 · (EU) 2016/1628',
 }
 function name(d) {
   const base = d.ref.split('-')[0]
-  return titles[base]
-    ? titles[base] + ' · (EU) ' + Number(base.slice(6)) + '/' + base.slice(1, 5)
-    : d.title
+  return titles[base] || d.title
 }
 const pending = (d) => d.event !== '建档' && !d.reviewed
 const badge = (v, c = '') => '<span class="badge ' + c + '">' + esc(v) + '</span>'
@@ -190,10 +243,11 @@ function renderFindingsCards(findings, showAll, status = '') {
       const liveDoc = state?.docs?.find((d) => d.id === f.id)
       const displayTitle = liveDoc ? name(liveDoc) : f.title
       const scoreHtml = typeof f.score === 'number' ? badge(f.score + ' 分', f.score >= 65 ? 'ok' : '') : ''
+      const domHtml = domainBadgesHtml(liveDoc || f)
       return `<button type="button" class="finding-item" data-jump="${f.id}">
         <div class="finding-item-top">${eventBadge(f.event)} ${badge(f.source, 'blue')} ${scoreHtml}<span>${esc(f.category || f.kind || '')}</span></div>
         <div class="finding-item-title">${esc(displayTitle)}</div>
-        <div class="finding-item-foot"><code>${esc(f.ref)}</code><span>查看详情 →</span></div>
+        <div class="finding-item-foot">${domHtml}<code>${esc(f.ref)}</code><span>查看详情 →</span></div>
       </button>`
     })
     .join('')
@@ -510,16 +564,21 @@ function controls(restore = true) {
     $('#source').value = ''
     $('#scope').value = ''
   }
-  $('#query').placeholder = intel ? '搜索品牌、标题或主题，如 自主作业' : '搜索法规编号、标题或关联编号'
+  $('#query').placeholder = intel
+    ? '搜索品牌、装备、标题或主题，如 收获机 / 自主作业（按 / 检索）'
+    : '搜索法规编号、装备、标题或关联编号（按 / 检索）'
   $('#query').setAttribute('aria-label', $('#query').placeholder)
   syncClearBtn()
   syncQuickChips()
+  renderDomainBar()
+  renderActiveFilters()
 }
-function visible() {
+function baseFilteredDocs(ignoreDomain = false) {
   const q = $('#query').value.trim().toLowerCase(),
     src = $('#source').value,
-    scope = $('#scope').value
-  const filtered = state.docs.filter(
+    scope = $('#scope').value,
+    activeDomain = desk() ? viewState[page].domain || '' : ''
+  const pool = state.docs.filter(
     (d) =>
       !!d.cluster === intelPage() &&
       (!src || d.source === src) &&
@@ -536,24 +595,97 @@ function visible() {
           delta: d.prev,
           reviewed: d.reviewed,
         }[scope]) &&
-      [d.ref, d.title, d.bases, d.kind, d.tags, d.category, name(d)].join(' ').toLowerCase().includes(q),
+      [d.ref, d.title, d.bases, d.kind, d.tags, d.category, name(d), ...domainLabels(d)]
+        .join(' ')
+        .toLowerCase()
+        .includes(q),
   )
+  const merged = intelPage() && scope !== 'all' ? latestStories(pool) : pool
+  const filtered = ignoreDomain ? merged : merged.filter((d) => matchesDomain(d, activeDomain))
   if (!intelPage())
     return scope === 'due' ? filtered.sort((a, b) => a.nextDate.localeCompare(b.nextDate)) : filtered
-  return (scope === 'all' ? filtered : latestStories(filtered)).sort(
+  return filtered.sort(
     (a, b) =>
       (scope === 'recent' ? 0 : b.score - a.score) || b.date.localeCompare(a.date) || b.id - a.id,
   )
 }
+function visible() {
+  return baseFilteredDocs(false)
+}
+function renderDomainBar() {
+  const bar = $('#domain-bar')
+  if (!bar || !state) return
+  if (!desk()) {
+    bar.hidden = true
+    return
+  }
+  bar.hidden = false
+  const pool = baseFilteredDocs(true)
+  const current = viewState[page].domain || ''
+  const counts = {
+    '': pool.length,
+    tractor: pool.filter((d) => matchesDomain(d, 'tractor')).length,
+    harvester: pool.filter((d) => matchesDomain(d, 'harvester')).length,
+    implement: pool.filter((d) => matchesDomain(d, 'implement')).length,
+    general: pool.filter((d) => matchesDomain(d, 'general')).length,
+  }
+  const items = [
+    ['', '全部装备', ''],
+    ['tractor', '拖拉机', 'is-tractor'],
+    ['harvester', '收获机', 'is-harvester'],
+    ['implement', '农机具', 'is-implement'],
+  ]
+  if (counts.general > 0 || current === 'general') items.push(['general', '综合农机', 'is-general'])
+  bar.innerHTML = `<div class="domain-pills" role="tablist" aria-label="按装备类型筛选">${items
+    .map(
+      ([id, label, cls]) =>
+        `<button type="button" role="tab" aria-selected="${current === id}" class="domain-pill ${cls} ${current === id ? 'active' : ''}" data-domain-pick="${id}">${cls ? '<span class="pill-dot"></span>' : ''}<span>${label}</span><span class="pill-count">${counts[id]}</span></button>`,
+    )
+    .join('')}</div><div class="kbd-hint" aria-hidden="true"><kbd>/</kbd><span>搜索</span><kbd>↑</kbd><kbd>↓</kbd><span>切换条目</span></div>`
+}
+function renderActiveFilters() {
+  const box = $('#active-filters')
+  if (!box || !desk()) return
+  const q = $('#query').value.trim(),
+    src = $('#source').value,
+    scope = $('#scope').value,
+    dom = viewState[page].domain || ''
+  const chips = []
+  if (dom) {
+    const label = DOMAIN_META[dom]?.label || dom
+    chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="domain">装备：${esc(label)} ×</button>`)
+  }
+  if (src) {
+    chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="source">来源：${esc(src)} ×</button>`)
+  }
+  if (scope) {
+    const opt = $('#scope')?.selectedOptions?.[0]?.textContent || scope
+    chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="scope">筛选：${esc(opt)} ×</button>`)
+  }
+  if (q) {
+    chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="query">关键词：${esc(q.slice(0, 18))} ×</button>`)
+  }
+  if (!chips.length) {
+    box.hidden = true
+    box.innerHTML = ''
+    return
+  }
+  box.hidden = false
+  box.innerHTML =
+    chips.join('') +
+    '<button type="button" class="active-filter-reset" data-reset-filters="1">重置全部</button>'
+}
 function list() {
   const docs = visible()
-  const hasFilter = !!($('#query').value.trim() || $('#source').value || $('#scope').value)
+  const dom = desk() ? viewState[page].domain || '' : ''
+  const hasFilter = !!($('#query').value.trim() || $('#source').value || $('#scope').value || dom)
+  const domNote = dom ? ' · ' + (DOMAIN_META[dom]?.label || dom) : ''
   const countHtml =
     '<div class="count">' +
     docs.length +
     (intelPage() && $('#scope').value !== 'all'
-      ? ' 条情报 · 已合并相似报道</div>'
-      : ' 条版本记录</div>')
+      ? ' 条情报' + domNote + ' · 已合并相似报道</div>'
+      : ' 条版本记录' + domNote + '</div>')
   if (!docs.length) {
     $('#list').innerHTML =
       countHtml +
@@ -569,6 +701,7 @@ function list() {
     <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + esc(d.kind)} <time>${esc(d.date || (d.cluster ? '日期待核' : d.captured.slice(0, 10)))}</time></div>
     <strong>${esc(name(d))}</strong>
     <div class="row"><code>${esc(d.ref)}</code><span>${d.reviewed ? '已复核' : pending(d) ? '● ' + esc(d.event) : d.cluster ? esc(d.kind) : d.fileCount ? d.fileCount + ' 份文件' : d.ext === 'json' ? '元数据' : d.prev ? '可对比' : '建档'}</span></div>
+    ${domainBadgesHtml(d)}
     ${d.nextDate ? '<div class="due">' + priorityBadge(d.priority) + ' ' + esc(d.stage) + '</div>' : ''}
     </button>`,
       )
@@ -578,6 +711,8 @@ function filter() {
   syncClearBtn()
   syncQuickChips()
   saveViewState()
+  renderDomainBar()
+  renderActiveFilters()
   const docs = visible()
   if (!docs.some((d) => d.id === selected)) {
     if (isMobile() && !mobileDetailOpen) {
@@ -748,7 +883,7 @@ function render(preserveState = false) {
   </div>`
   $('#detail').innerHTML = `
     ${mobileBar}
-    <div class="row">${badge(d.kind, 'blue')} ${badge(d.reviewed ? '已复核' : d.event, d.reviewed ? 'ok' : '')}<time>${esc(d.source)}　${esc(d.ref)}</time></div>
+    <div class="row">${badge(d.kind, 'blue')} ${badge(d.reviewed ? '已复核' : d.event, d.reviewed ? 'ok' : '')} ${domainBadgesHtml(d, true)}<time>${esc(d.source)}　${esc(d.ref)}</time></div>
     <h2>${esc(name(d))}</h2>
     ${name(d) !== d.title ? '<p class="subtitle">' + esc(d.title) + '</p>' : ''}
     <div class="actions">${link(d.url, d.intel ? '查看来源' : '官方来源')}${d.notificationLink ? link(d.notificationLink, 'WTO 通报原件') : ''}<a href="/api/raw/${d.id}">下载快照 ↓</a>
@@ -885,7 +1020,7 @@ function render(preserveState = false) {
         : '') +
       `<p>采集于 ${date(source.captured)} · ${source.ext.toUpperCase()} · ${link(source.file, '采集地址')}</p><code class="hash">SHA-256　${source.sha}</code>
     ${d.intel ? '<p>' + (d.ext === 'json' ? '检索或订阅的结构化摘录，可能截断。' : '网页快照，正文提取可能截断。') + ' ' + d.intel.mentions.map((m) => link(m.link, m.host)).join('　') + '</p>' : ''}
-    ${d.bases ? '<p>关联 CELEX　' + esc(d.bases) + '</p>' : ''}
+    ${d.bases ? '<p>' + (d.source === 'EU' ? '关联 CELEX' : '覆盖目录') + '　' + esc(d.bases) + '</p>' : ''}
     ${d.source === 'ISO' && d.ext === 'json' ? '<p>基于 ' + link('https://www.iso.org/open-data.html', 'ISO Open Data') + ' iso_deliverables_metadata · ' + link('https://opendatacommons.org/licenses/by/1-0/', 'ODC-By 1.0') + '</p>' : ''}
     ${['ISO', 'SC19'].includes(d.source) && d.ext === 'html' ? '<p>ISO 官方目录原始表格行，仅记录编号、标题与项目阶段。</p>' : ''}
     <p>行号对应归档提取文本，图表和排版以下载快照为准。</p>
@@ -978,7 +1113,7 @@ function other(force = false) {
       page === 'explore'
         ? state.explore
         : page === 'feeds'
-          ? { feeds, busy: state.busy }
+          ? { feeds, busy: state.busy, feedsFilter }
           : { runs, jobs, aiCalls: ai.calls, aiTokens: ai.tokens, recent: patrol?.recent, webhook: state.webhook },
     )
   if (!force && fp === otherFingerprint) return
@@ -1006,24 +1141,55 @@ function other(force = false) {
   if (page === 'feeds') {
     const enabledCount = feeds.filter((f) => f.enabled).length
     const failedCount = feeds.filter((f) => f.enabled && f.status === '采集异常').length
-    $('#other').innerHTML =
-      `<div class="feeds-toolbar"><div class="feeds-toolbar-stats"><b>信息源概览</b>${badge('已启用 ' + enabledCount + ' / ' + feeds.length, 'blue')}${failedCount ? badge('异常 ' + failedCount, 'red') : badge('全部正常', 'ok')}</div></div>` +
-      feeds
-        .map((f) => {
-          const lastDesc = f.success ? `${relPast(f.success)}（${shortDate(f.success)}）` : '尚未成功'
-          const nextDesc = !f.enabled
-            ? '已暂停'
-            : f.due > Date.now()
-              ? `${relFuture(f.due)}（${shortDate(f.due)}）`
-              : '等待执行'
-          const statusCls =
-            !f.enabled ? '' : f.status === '采集异常' ? 'red' : f.status === '采集中' ? 'blue' : f.status === '正常' ? 'ok' : 'amber'
-          return `<div class="feed"><div><h3>${link(f.url, f.name)}　${badge(f.enabled ? f.status : '已暂停', statusCls)}</h3>
+    if (feedsFilter === 'failed' && !failedCount) feedsFilter = 'all'
+    const regFeeds = feeds.filter((f) => !f.intel)
+    const intelFeeds = feeds.filter((f) => !!f.intel)
+    const renderFeedCard = (f) => {
+      const lastDesc = f.success ? `${relPast(f.success)}（${shortDate(f.success)}）` : '尚未成功'
+      const nextDesc = !f.enabled
+        ? '已暂停'
+        : f.due > Date.now()
+          ? `${relFuture(f.due)}（${shortDate(f.due)}）`
+          : '等待执行'
+      const statusCls =
+        !f.enabled ? '' : f.status === '采集异常' ? 'red' : f.status === '采集中' ? 'blue' : f.status === '正常' ? 'ok' : 'amber'
+      return `<div class="feed"><div><div class="feed-title-row"><h3>${link(f.url, f.name)}</h3>${badge(f.enabled ? f.status : '已暂停', statusCls)}${domainBadgesHtml(f)}</div>
     <p>${esc(f.scope)}</p><p>上次成功：<b>${esc(lastDesc)}</b>　·　下次巡检：<b>${esc(nextDesc)}</b></p>
     ${f.note ? '<span class="error">' + esc(f.note) + '</span>' : ''}</div>
     <div class="actions"><button data-toggle="${f.source}">${f.enabled ? '暂停' : '启用'}</button><button data-scan="${f.source}" ${!f.enabled || state.busy ? 'disabled' : ''}>${state.busy === f.source ? '采集中…' : '立即采集'}</button></div></div>`
-        })
-        .join('')
+    }
+    const filterTabs = [
+      ['all', '全部 (' + feeds.length + ')'],
+      ['reg', '法规与标准 (' + regFeeds.length + ')'],
+      ['intel', '行业资讯 (' + intelFeeds.length + ')'],
+      ...(failedCount ? [['failed', '异常 (' + failedCount + ')']] : []),
+    ]
+    const filterMatch = (f) =>
+      feedsFilter === 'all'
+        ? true
+        : feedsFilter === 'reg'
+          ? !f.intel
+          : feedsFilter === 'intel'
+            ? !!f.intel
+            : f.enabled && f.status === '采集异常'
+    const regShown = regFeeds.filter(filterMatch)
+    const intelShown = intelFeeds.filter(filterMatch)
+    $('#other').innerHTML =
+      `<div class="feeds-toolbar"><div class="feeds-toolbar-stats"><b>信息源概览</b>${badge('已启用 ' + enabledCount + ' / ' + feeds.length, 'blue')}${failedCount ? badge('异常 ' + failedCount, 'red') : badge('全部正常', 'ok')}</div><div class="feeds-filter-pills" role="group" aria-label="信息源分类">${filterTabs
+        .map(
+          ([k, label]) =>
+            `<button type="button" class="${feedsFilter === k ? 'active' : ''}" data-feeds-filter="${k}">${label}</button>`,
+        )
+        .join('')}</div></div>` +
+      (regShown.length
+        ? `<h4 class="feeds-group-title">官方与标准法规源 ${badge(regShown.length + ' 源', 'blue')}</h4>` +
+          regShown.map(renderFeedCard).join('')
+        : '') +
+      (intelShown.length
+        ? `<h4 class="feeds-group-title">行业媒体与资讯源 ${badge(intelShown.length + ' 源', 'ok')}</h4>` +
+          intelShown.map(renderFeedCard).join('')
+        : '') +
+      (!regShown.length && !intelShown.length ? '<p class="empty-state">当前筛选下没有信息源。</p>' : '')
   }
   if (page === 'log') {
     const recentPatrols = patrol?.recent || []
@@ -1338,29 +1504,55 @@ function renderSummary() {
   const failed = enabled.filter((f) => f.status === '采集异常')
   const regs = docs.filter((d) => !d.cluster)
   const stories = latestStories(docs.filter((d) => d.cluster))
+  const regHarv = regs.filter((d) => matchesDomain(d, 'harvester')).length
+  const intelHarv = stories.filter((d) => matchesDomain(d, 'harvester')).length
+  const regImpl = regs.filter((d) => matchesDomain(d, 'implement')).length
+  const intelImpl = stories.filter((d) => matchesDomain(d, 'implement')).length
   const curScope = desk() ? $('#scope')?.value || '' : ''
-  box.innerHTML = [
-    ['法规与标准版本', regs.length, 'docs', ''],
-    ['法规待复核', regs.filter(pending).length, 'docs', 'todo'],
-    ['行业情报', stories.length, 'intel', ''],
-    ['异常来源', failed.length + ' / ' + enabled.length, 'feeds', ''],
+  const curDom = desk() ? viewState[page].domain || '' : ''
+  const targetPage = desk() ? page : 'docs'
+  const tiles = [
+    {
+      title: '法规与标准',
+      sub: '待复核 ' + regs.filter(pending).length,
+      value: regs.length,
+      attrs: 'data-page="docs" data-filter="" data-reset-domain="1"',
+      active: page === 'docs' && !curScope && !curDom,
+    },
+    {
+      title: '行业情报',
+      sub: '高分 ≥65 · ' + stories.filter(priority).length,
+      value: stories.length,
+      attrs: 'data-page="intel" data-filter="" data-reset-domain="1"',
+      active: page === 'intel' && !curScope && !curDom,
+    },
+    {
+      title: '收获机追踪',
+      sub: `法规 ${regHarv} · 情报 ${intelHarv}`,
+      value: page === 'intel' ? intelHarv : regHarv,
+      attrs: `data-summary-domain="harvester" data-target-page="${targetPage}"`,
+      active: desk() && curDom === 'harvester',
+    },
+    {
+      title: '农机具追踪',
+      sub: `法规 ${regImpl} · 情报 ${intelImpl}`,
+      value: page === 'intel' ? intelImpl : regImpl,
+      attrs: `data-summary-domain="implement" data-target-page="${targetPage}"`,
+      active: desk() && curDom === 'implement',
+    },
+    {
+      title: '信息源状态',
+      sub: failed.length ? '存在采集异常' : '全部运行正常',
+      value: failed.length + ' / ' + enabled.length,
+      attrs: 'data-page="feeds" data-filter=""',
+      active: page === 'feeds',
+      alert: !!failed.length,
+    },
   ]
-    .map(([title, value, p, f], i) => {
-      const activeTile = page === p && (p === 'feeds' || curScope === f)
-      const cls = [i === 3 && failed.length ? 'alert' : '', activeTile ? 'active-tile' : ''].filter(Boolean).join(' ')
-      return (
-        '<button class="' +
-        cls +
-        '" data-page="' +
-        p +
-        '" data-filter="' +
-        f +
-        '">' +
-        title +
-        '<strong>' +
-        value +
-        '</strong></button>'
-      )
+  box.innerHTML = tiles
+    .map((t) => {
+      const cls = [t.alert ? 'alert' : '', t.active ? 'active-tile' : ''].filter(Boolean).join(' ')
+      return `<button class="${cls}" ${t.attrs}><span class="tile-label"><span>${t.title}</span><span class="tile-sub">${t.sub}</span></span><strong>${t.value}</strong></button>`
     })
     .join('')
 }
@@ -1402,6 +1594,10 @@ async function refresh() {
     (previous?.day !== updated.day ||
       previous?.checked !== updated.checked ||
       previous?.trackingStatus !== updated.trackingStatus)
+  const metaChanged =
+    updated &&
+    (previous?.bases !== updated.bases ||
+      JSON.stringify(previous?.domains || []) !== JSON.stringify(updated.domains || []))
   const first = !state
   const nextActive = !!next.patrol?.active
   const nextLast = next.patrol?.last
@@ -1453,12 +1649,12 @@ async function refresh() {
   renderSummary()
   if (desk()) {
     filter()
-    if ((changed || tracked) && selected && selected === doc?.id) {
+    if ((changed || tracked || metaChanged) && selected && selected === doc?.id) {
       const seq = request
       const current = await api('version/' + selected)
       if (seq !== request) return
       doc = current
-      if (tab === 'impact') render(true)
+      if (tab === 'impact' || metaChanged) render(true)
       else if (tracked && $('.tracking')) {
         const open = $('.tracking details')?.open
         $('.tracking').outerHTML = fileLinks(doc)
@@ -1499,6 +1695,53 @@ document.addEventListener('click', async (e) => {
     $('#query').value = ''
     $('#source').value = ''
     $('#scope').value = ''
+    if (desk()) viewState[page].domain = ''
+    filter()
+    renderSummary()
+    return
+  }
+  if (a.clearFilter) {
+    if (a.clearFilter === 'domain' && desk()) viewState[page].domain = ''
+    if (a.clearFilter === 'source') $('#source').value = ''
+    if (a.clearFilter === 'scope') $('#scope').value = ''
+    if (a.clearFilter === 'query') $('#query').value = ''
+    filter()
+    renderSummary()
+    return
+  }
+  if (a.domainPick !== undefined) {
+    if (desk()) {
+      viewState[page].domain = a.domainPick
+      if (isMobile() && mobileDetailOpen) {
+        if (history.state?.argusMobileDetail) history.back()
+        else setMobileDetail(false, false)
+      }
+      filter()
+      renderSummary()
+    }
+    return
+  }
+  if (a.feedsFilter) {
+    feedsFilter = a.feedsFilter
+    other(true)
+    return
+  }
+  if (a.summaryDomain) {
+    const nextPage = a.targetPage || (desk() ? page : 'docs')
+    if (page !== nextPage) {
+      saveViewState()
+      page = nextPage
+      document.querySelectorAll('nav button').forEach((v) => v.classList.toggle('active', v.dataset.page === page))
+      $('#heading').textContent = page === 'intel' ? '海外农机行业情报' : '海外农机法规追踪'
+      $('#desk').hidden = false
+      $('#other').hidden = true
+      controls(true)
+    }
+    viewState[page].domain = viewState[page].domain === a.summaryDomain ? '' : a.summaryDomain
+    if (isMobile() && mobileDetailOpen) {
+      if (history.state?.argusMobileDetail) history.back()
+      else setMobileDetail(false, false)
+    }
     filter()
     renderSummary()
     return
@@ -1566,7 +1809,7 @@ document.addEventListener('click', async (e) => {
       if (active && isMobile()) v.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' })
     })
     $('#heading').textContent = {
-      docs: '海外拖拉机法规追踪',
+      docs: '海外农机法规追踪',
       intel: '海外农机行业情报',
       explore: '来源发现',
       feeds: '信息源管理',
@@ -1579,24 +1822,37 @@ document.addEventListener('click', async (e) => {
       settingsDirty = false
       settingsMode = state.settings?.mode || ''
     }
-    if (desk()) controls(!a.jump && a.filter === undefined && !a.theme)
+    if (desk()) {
+      if (a.resetDomain) viewState[page].domain = ''
+      controls(!a.jump && a.filter === undefined && !a.theme)
+    } else {
+      renderDomainBar()
+    }
     if (a.theme) {
+      viewState[page].domain = ''
       $('#query').value = a.theme
       $('#source').value = ''
       $('#scope').value = ''
       syncClearBtn()
       syncQuickChips()
+      renderDomainBar()
+      renderActiveFilters()
     }
     if (a.filter !== undefined) {
       $('#scope').value = a.filter
       $('#query').value = $('#source').value = ''
       syncClearBtn()
       syncQuickChips()
+      renderDomainBar()
+      renderActiveFilters()
     }
     renderSummary()
     if (a.jump) {
+      viewState[page].domain = ''
       if (intelPage()) $('#scope').value = 'all'
       syncQuickChips()
+      renderDomainBar()
+      renderActiveFilters()
       renderSummary()
       await choose(+a.jump)
       if (isMobile()) {
@@ -1804,6 +2060,48 @@ document.addEventListener('click', async (e) => {
 })
 document.addEventListener('change', (e) => {
   if (e.target.id === 'version') choose(+e.target.value, true)
+})
+document.addEventListener('keydown', (e) => {
+  if (!desk() || e.ctrlKey || e.metaKey || e.altKey) return
+  const tag = document.activeElement?.tagName
+  const editing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)
+  if (e.key === '/' && !editing) {
+    e.preventDefault()
+    $('#query')?.focus()
+    $('#query')?.select()
+    return
+  }
+  if (e.key === 'Escape') {
+    if (document.activeElement === $('#query') && $('#query').value) {
+      $('#query').value = ''
+      filter()
+      renderSummary()
+      return
+    }
+    if (mobileDetailOpen && isMobile()) {
+      if (history.state?.argusMobileDetail) history.back()
+      else setMobileDetail(false, false)
+    }
+    return
+  }
+  if (editing) return
+  if (['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key)) {
+    const docs = visible()
+    if (!docs.length) return
+    const idx = docs.findIndex((d) => d.id === selected)
+    const step = e.key === 'ArrowDown' || e.key === 'j' ? 1 : -1
+    const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(docs.length - 1, idx + step))
+    if (docs[nextIdx] && docs[nextIdx].id !== selected) {
+      if (reviewDirty) {
+        e.preventDefault()
+        toast('复核记录有未保存修改，请先保存后再切换条目', 'info')
+        return
+      }
+      e.preventDefault()
+      choose(docs[nextIdx].id)
+      $('#list .active')?.scrollIntoView({ block: 'nearest' })
+    }
+  }
 })
 window.addEventListener('unhandledrejection', (e) => toast(e.reason?.message || '请求失败', 'error'))
 $('nav button').classList.add('active')

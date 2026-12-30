@@ -4,8 +4,18 @@ import { clean } from './content.js'
 const host = 'https://committee.iso.org'
 export const catalogues = [
   host + '/ics/65.060.10/x/',
+  host + '/ics/65.060.50/x/',
+  host + '/ics/65.060.20/x/',
+  host + '/ics/65.060.30/x/',
+  host + '/ics/65.060.40/x/',
+  host + '/ics/65.060.01/x/',
   ...['47012', '47022', '47032'].map((id) => host + '/committee/' + id + '/x/catalogue/'),
 ]
+const committees = { 47012: 'TC 23/SC 2', 47022: 'TC 23/SC 3', 47032: 'TC 23/SC 4' }
+function catalogueLabel(file) {
+  const [, type, id] = new URL(file).pathname.split('/')
+  return type === 'ics' ? 'ICS ' + id : committees[id]
+}
 function* elements(node) {
   if (node.tagName) yield node
   for (const child of node.childNodes || []) yield* elements(child)
@@ -45,12 +55,14 @@ export async function scanCatalogues({ save, get }) {
   const docs = new Map()
   for (const file of catalogues) {
     const rows = catalogue(await get(file), file)
+    const label = catalogueLabel(file)
     if (rows.length < 10) throw Error('ISO 目录异常或不完整 · ' + file)
     for (const d of rows) {
       const prior = docs.get(d.key)
-      if (prior && prior.text !== d.text) throw Error('ISO 各目录内容不一致 · ' + d.ref)
-      if (!prior) docs.set(d.key, d)
+      if (prior && prior.doc.text !== d.text) throw Error('ISO 各目录内容不一致 · ' + d.ref)
+      if (!prior) docs.set(d.key, { doc: d, bases: new Set([label]) })
+      else prior.bases.add(label)
     }
   }
-  for (const doc of docs.values()) save(doc)
+  for (const { doc, bases } of docs.values()) save({ ...doc, bases: [...bases].join(' · ') })
 }

@@ -52,6 +52,13 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
       bytes: Buffer.from(body),
     })
   }
+  const machinery = s.save('EU', {
+    ...input,
+    key: 'machinery',
+    title: 'Machinery Regulation',
+    ref: '32023R1230',
+    text: 'Machinery Regulation',
+  }, true)
   s.db.close()
   const port = 48000 + Math.floor(Math.random() * 10000),
     pw = 'isolated-test-only'
@@ -107,6 +114,14 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   assert.equal((await fetch(url + 'evidence-raw/1')).status, 401)
   const first = await fetch(url + 'state', { headers })
   const firstBody = await first.json()
+  assert.deepEqual(firstBody.equipmentDomains, [
+    { id: 'tractor', label: '拖拉机' },
+    { id: 'harvester', label: '收获机' },
+    { id: 'implement', label: '农机具' },
+  ])
+  assert.deepEqual(firstBody.feeds.find((f) => f.source === 'OECD').domains, ['tractor'])
+  assert.deepEqual(firstBody.feeds.find((f) => f.source === 'EAEU').domains, ['tractor', 'implement'])
+  assert.deepEqual(firstBody.feeds.find((f) => f.source === 'PROFI').domains, ['tractor', 'harvester', 'implement'])
   assert.ok(firstBody.patrol)
   assert.equal(firstBody.patrol.active, null)
   assert.equal(firstBody.patrol.schedule.enabledCount, 0)
@@ -126,6 +141,7 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   const v = await (await fetch(url + 'version/1', { headers })).json()
   assert.equal(v.memo, '已核对')
   assert.equal(v.reviewed, 1)
+  assert.deepEqual(v.domains, [])
   assert.equal(await (await fetch(url + 'raw/1', { headers })).text(), 'original')
   assert.equal((await post({ type: 'analyze', id: 1 })).status, 400)
   assert.equal((await post({ type: 'toggle', source: 'EU', enabled: true })).status, 200)
@@ -134,8 +150,14 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   const noticeCard = state.docs.find((d) => d.id === current)
   assert.equal(noticeCard.priority, '紧急')
   assert.equal(noticeCard.fileCount, 1)
+  assert.deepEqual(noticeCard.domains, ['tractor'])
   assert.equal(noticeCard.revised, 1)
   const detail = await (await fetch(url + 'version/' + current, { headers })).json()
+  assert.deepEqual(detail.domains, noticeCard.domains)
+  const machineryCard = state.docs.find((d) => d.id === machinery)
+  assert.deepEqual(machineryCard.domains, ['harvester', 'implement'])
+  const machineryDetail = await (await fetch(url + 'version/' + machinery, { headers })).json()
+  assert.deepEqual(machineryDetail.domains, machineryCard.domains)
   const latest = await (await fetch(url + 'evidence/' + detail.files[0].id, { headers })).json()
   assert.equal(latest.body, 'updated')
   assert.equal(latest.vid, current)

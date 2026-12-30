@@ -11,6 +11,11 @@ export const schema = [
 const today = () => new Date().toISOString().slice(0, 10)
 export const budget = () =>
   Math.min(12, /^\d+$/.test(process.env.SEARCH_PER_DAY) ? Number(process.env.SEARCH_PER_DAY) : 2)
+export function equipmentPrefix(term = '') {
+  if (/\b(?:harvesters?|combine|threshers?)\b/i.test(term)) return 'combine harvester'
+  if (/\b(?:implements?|sprayers?|balers?|seeders?|planters?|tillage)\b/i.test(term)) return 'agricultural implement'
+  return 'agricultural tractor'
+}
 export function plan(store, mode) {
   const { all, one, exec } = store
   const wide = ['news', 'web'].includes(mode)
@@ -31,7 +36,19 @@ export function plan(store, mode) {
   )
   const rotation =
     mode === 'press'
-      ? ['tractor', 'ISOBUS', 'autonomous', 'tractor', 'electric', 'safety']
+      ? [
+          'tractor',
+          'electric',
+          'ISOBUS',
+          'autonomous',
+          'tractor',
+          'safety',
+          'harvester',
+          'implement',
+          'sprayer',
+          'baler',
+          'seeder',
+        ]
       : focus.slice(1)
   let term = rotation[turns % rotation.length]
   if (turns % 3 === 1 && recent.length) {
@@ -51,7 +68,7 @@ export function plan(store, mode) {
   const trigger = updates.flatMap((r) => watchTerms(r.ref, r.title)).find((t) => rotation.includes(t))
   if (trigger) term = trigger
   if (wide) {
-    term = 'agricultural tractor ' + term
+    term = equipmentPrefix(term) + ' ' + term
     if (!trigger && mode === 'web' && turns % 2 && tracked.length)
       term = 'site:' + tracked[Math.floor(turns / 2) % tracked.length].host + ' agricultural tractor'
   }
@@ -102,7 +119,7 @@ export function indexStory(store, vid, source, d) {
     if (!link) continue
     const host = domain(link)
     if (
-      /(^|\.)(facebook\.com|instagram\.com|youtube\.com|linkedin\.com|twitter\.com|x\.com|outlook\.com|google\.com|doi\.org|youtu\.be|bit\.ly|t\.co|wp\.com|amazonaws\.com|cloudfront\.net|futurefarming\.com|agrimachinerynews\.com|agcocorp\.com|cema-agri\.org|gov\.uk)$/.test(
+      /(^|\.)(facebook\.com|instagram\.com|youtube\.com|linkedin\.com|twitter\.com|x\.com|outlook\.com|google\.com|doi\.org|youtu\.be|bit\.ly|t\.co|wp\.com|amazonaws\.com|cloudfront\.net|futurefarming\.com|agrimachinerynews\.com|agcocorp\.com|cema-agri\.org|gov\.uk|profi\.co\.uk|farmprogress\.com|oemoffhighway\.com)$/.test(
         host,
       )
     )

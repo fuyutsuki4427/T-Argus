@@ -41,8 +41,8 @@
     <main>
       <div class="intro">
         <div>
-          <small class="eyebrow">TRACTOR REGULATION &amp; INDUSTRY INTELLIGENCE</small>
-          <h1 id="heading">海外拖拉机法规追踪</h1>
+          <small class="eyebrow">AGRI-MACHINERY REGULATION &amp; INTELLIGENCE · TRACTORS · HARVESTERS · IMPLEMENTS</small>
+          <h1 id="heading">海外农机法规追踪</h1>
         </div>
         <div class="intro-actions">
           <button id="scan" class="primary">↻　立即巡检</button>
@@ -50,6 +50,7 @@
       </div>
       <section id="patrol-bar" aria-live="polite" hidden></section>
       <div id="summary"></div>
+      <section id="domain-bar" class="domain-bar" aria-label="装备类型切换" hidden></section>
       <section id="desk">
         <aside>
           <div class="filters">
@@ -57,7 +58,7 @@
               <input
                 id="query"
                 type="search"
-                placeholder="搜索法规编号、标题或关联编号"
+                placeholder="搜索法规编号、标题、装备或关联编号（按 / 快捷搜索）"
                 aria-label="搜索法规"
               />
               <button type="button" id="clear-query" class="clear-btn" aria-label="清空搜索" hidden>×</button>
@@ -74,6 +75,7 @@
               </select>
             </div>
             <div id="quick-chips" class="quick-chips" role="group" aria-label="快捷筛选"></div>
+            <div id="active-filters" class="active-filters" hidden></div>
           </div>
           <div id="list"></div>
         </aside>

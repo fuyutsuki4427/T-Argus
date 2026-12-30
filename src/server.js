@@ -1,4 +1,5 @@
 import { discovery } from './intel.js'
+import { EQUIPMENT_DOMAINS, parseDomains, sourceDomains } from './equipment.js'
 import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
@@ -57,10 +58,11 @@ let testingAi = false
 function state() {
   return {
     explore: discovery(store),
+    equipmentDomains: EQUIPMENT_DOMAINS,
     feeds: all('SELECT * FROM feed')
       .filter((f) => Object.hasOwn(sources, f.source))
-      .map((f) => ({ ...f, ...sources[f.source] })),
-    docs: all(`SELECT id,source,ref,title,kind,date,captured,ext,prev,event,reviewed,bases,pending,
+      .map((f) => ({ ...f, ...sources[f.source], domains: sourceDomains(f.source) })),
+    docs: all(`SELECT id,source,ref,title,kind,date,captured,ext,prev,event,reviewed,bases,pending,version.domains,
       i.score,i.category,i.cluster,i.tags,t.status AS trackingStatus,t.checked,
       CASE WHEN t.dates IS NOT NULL AND NOT EXISTS(SELECT 1 FROM version newer
         WHERE newer.source=version.source AND newer.doc=version.doc AND newer.id>version.id)
@@ -70,7 +72,8 @@ function state() {
       EXISTS(SELECT 1 FROM analysis WHERE vid=version.id) AS analyzed
       FROM version LEFT JOIN intel i ON i.vid=version.id LEFT JOIN tracking t ON t.vid=version.id
       ORDER BY (event!='建档') DESC, CASE WHEN event='建档' THEN date ELSE captured END DESC,id DESC`).map(
-      ({ dates, ...d }) => {
+      ({ dates, domains, ...row }) => {
+        const d = { ...row, domains: parseDomains(domains) }
         if (!dates) return d
         const clock = timing(JSON.parse(dates))
         return {

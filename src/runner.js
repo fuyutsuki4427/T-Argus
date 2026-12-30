@@ -1,4 +1,5 @@
 import { plan } from './intel.js'
+import { parseDomains } from './equipment.js'
 import { sources, download } from './sources.js'
 import { collectFiles } from './references.js'
 import { saveEvidence } from './tracking.js'
@@ -218,12 +219,13 @@ export function createRunner(store, get = download, sourceMap = sources) {
   }
   function recordFinding(p, entry, id) {
     const item = one(
-      `SELECT v.id,v.source,v.ref,v.title,v.kind,v.date,v.captured,v.event,
+      `SELECT v.id,v.source,v.ref,v.title,v.kind,v.date,v.captured,v.event,v.domains,
       i.cluster,i.score,i.category
       FROM version v LEFT JOIN intel i ON i.vid=v.id WHERE v.id=?`,
       id,
     )
     if (!item) return
+    item.domains = parseDomains(item.domains)
     const field =
       item.event === '新增'
         ? 'added'
@@ -501,6 +503,7 @@ export function createRunner(store, get = download, sourceMap = sources) {
             event,
             sha,
             url: doc.url,
+            domains: doc.domains,
             category: doc.intel?.category,
             priority: doc.intel?.score,
             topics: doc.hints.map((h) => h.name),

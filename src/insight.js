@@ -1,4 +1,5 @@
 import { isIP } from 'node:net'
+import { classifyEquipment, EQUIPMENT_DOMAINS } from './equipment.js'
 
 // Links are evidence only. The downloader never takes an address from this list.
 export function canonical(input) {
@@ -104,10 +105,37 @@ const disciplines = [
     '',
     'sales',
   ],
+  [
+    '收获与脱粒',
+    /\b(?:harvesters?|threshers?|threshing|(?:grain|corn) headers?|combine harvesters?|swathers?|windrowers?)\b|收获机|脱粒/i,
+    '按作物、含水率和行进速度核对割台宽度、脱粒损失、破损率及吞吐量。',
+    '4254',
+    'harvester',
+  ],
+  [
+    '耕整与播植',
+    /\b(?:tillage|cultivators?|harrows?|ploughs?|plows?|planters?|seeders?|seed(?:ing)? drills?|transplanters?)\b|耕整|播种机|插秧机|旋耕机/i,
+    '按土壤条件、速度和作业深度复测耕整质量、播深、株距及漏播率。',
+    '4254',
+    'seeder',
+  ],
+  [
+    '植保与打捆',
+    /\b(?:sprayers?|crop protection|balers?|baling|mower[- ]conditioners?|tedders?)\b|喷雾机|植保机|打捆机|16119/i,
+    '核对喷量、均匀性及漂移测试条件，按物料和含水率核验捆密度与作业效率。',
+    '16119',
+    'sprayer',
+  ],
+  [
+    '机械安全与道路',
+    /\b(?:machinery safety|machinery regulation|non[- ]road mobile machinery|NRMM|2023\/1230|2025\/14|2016\/1628|[03]?(?:2023R1230|2025R0014|2016R1628))\b|机械安全|道路通行/i,
+    '分别核对机械防护、紧急停止、道路通行和排放要求的适用条件及生效日期。',
+    ['02023R1230', '02025R0014', '02016R1628'],
+    'implement',
+  ],
 ]
-const tractor = /\btractors?\b|traktor|tracteur|trator(?:es)?\b/i
 const brands =
-  /\b(AGCO|Fendt|Massey Ferguson|John Deere|CLAAS|Kubota|New Holland|Case IH|Valtra|Deutz.Fahr|Zetor|CNH|JCB|Mahindra|PTx|Zoomlion|Yanmar|Monarch|AgXeed|Sabanto)\b/gi
+  /\b(AGCO|Fendt|Massey Ferguson|John Deere|CLAAS|Kubota|New Holland|Case IH|Valtra|Deutz.Fahr|Zetor|CNH|JCB|Mahindra|PTx|Zoomlion|Yanmar|Monarch|AgXeed|Sabanto|Krone|Kuhn|Lemken|Amazone|Horsch|Kverneland|Pottinger|Pöttinger|Vaderstad|Väderstad|Grimme|Ropa|Holmer|MacDon|Lovol|Weichai|YTO|Bednar|Samson|Joskin|Fliegl|Hardi|Berthoud|Apache|Hagie|Miller|Rostselmash|Gomselmash)\b/gi
 const standards =
   /\b(?:ISO|EN|OECD)\s*(?:\/(?:DIS|CD|FDIS))?\s*(?:Code\s*)?\d{2,6}|standardisation|standardi[sz]ation|draft standard/i
 export const focus = [
@@ -119,6 +147,9 @@ export const focus = [
   'transmission',
   'sales',
   'regulation',
+  'harvester',
+  'implement',
+  'sprayer',
 ]
 export function assess(source, d) {
   const s = d.text
@@ -152,8 +183,9 @@ export function assess(source, d) {
     reasons.push(label + ' ' + (n > 0 ? '+' : '') + n)
   }
   add(d.kind, { GOVUK: 32, CEMA: 30, AGCO: 24, RESEARCH: 12, WEB: 6, NEWS: 6 }[source] ?? 16)
-  if (tractor.test(s.replace(/Tractor Zoom/gi, ''))) add('拖拉机', 24)
-  if (tractor.test(d.title) && rules.length) add('标题直指整机', 8)
+  const [primary] = classifyEquipment({ title: d.title, body: s })
+  if (primary) add(EQUIPMENT_DOMAINS.find(({ id }) => id === primary).label, 24)
+  if (rules.length && classifyEquipment({ title: d.title }).length) add('标题直指整机', 8)
   if (/\b(CRM|scholarship|auction|award ceremony|top 5|wellbeing)\b/i.test(d.title))
     add('非研发或汇编', -25)
   if (names.length) add('企业', 8)
@@ -176,7 +208,7 @@ export function checks(body) {
   const rows = body.split('\n')
   const figures = rows
     .flatMap((row, i) => {
-      const values = row.match(/\b\d[\d,.]*\s?(?:hp|kW|Nm|rpm|hours?|kWh|kN|km\/h|kg|litres?|bar)\b/gi)
+      const values = row.match(/\b\d[\d,.]*\s?(?:hp|kW|Nm|rpm|hours?|kWh|kN|km\/h|kg|lit(?:re|er)s?|bar|ha\/h|t\/h|L\/min|L\/ha|bushels?|m(?!\s*\/)|L)\b/gi)
       return values
         ? [
             {
@@ -196,20 +228,19 @@ export function checks(body) {
     }),
   )
 }
+const referenceKeys = (key) => key ? [].concat(key) : []
 function applies(ref, key) {
-  return (
-    !!key &&
-    (ref === key ||
-      ref.startsWith(key + '-') ||
-      (/^\d+$/.test(key) && new RegExp('\\b' + key + '\\b').test(ref)))
-  )
+  if (/^0\d{4}R\d{4}$/.test(key) && ref === '3' + key.slice(1)) return true
+  return ref === key || ref.startsWith(key + '-') ||
+    (/^\d+$/.test(key) && new RegExp('\\b' + key + '\\b').test(ref))
 }
 export function watchTerms(ref, title) {
-  return disciplines.filter(([, re, , key]) => applies(ref, key) || re.test(title)).map((r) => r[4])
+  return disciplines.filter(([, re, , key]) =>
+    referenceKeys(key).some((id) => applies(ref, id)) || re.test(title)).map((r) => r[4])
 }
 export function coverage(store, doc) {
   const names = disciplines
-    .filter(([, re, , key]) => applies(doc.ref, key) || re.test(doc.title))
+    .filter(([, re, , key]) => referenceKeys(key).some((id) => applies(doc.ref, id)) || re.test(doc.title))
     .map((r) => r[0])
   if (!names.length) return []
   return store
@@ -227,18 +258,18 @@ export function coverage(store, doc) {
 }
 export function related(store, doc) {
   const active = disciplines.filter(([name]) => doc.intel.tags.includes(name))
-  const refs = active.map((r) => r[3]).filter(Boolean)
+  const refs = new Set(active.flatMap((r) => referenceKeys(r[3])))
   const records = store.all(
     "SELECT id,ref,title,kind,source FROM version WHERE source IN ('EU','ISO','SC19','OECD') ORDER BY id DESC",
   )
-  const law = refs
+  const law = [...refs]
     .flatMap((key) => {
       const matches = records.filter((r) => applies(r.ref, key) && !/ · (?:95|98|99)\./.test(r.kind))
       if (/^\d+$/.test(key))
         matches.sort((a, b) => Number(b.ref.includes(key + '-1:')) - Number(a.ref.includes(key + '-1:')))
       const draft = matches.find((r) => / · [1-5]\d\.(?!98)/.test(r.kind))
       const candidates = [matches[0], draft].filter((r, i, a) => r && a.indexOf(r) === i)
-      return candidates.map((r) => ({ ...r, why: active.find((t) => t[3] === key)[0] }))
+      return candidates.map((r) => ({ ...r, why: active.find((t) => referenceKeys(t[3]).includes(key))[0] }))
     })
     .slice(0, 4)
   const other = store

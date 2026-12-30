@@ -2,10 +2,18 @@ import { parseFeed } from '@rowanmanning/feed-parser'
 import { setTimeout as pause } from 'node:timers/promises'
 import { html, clean, hash, lines } from './content.js'
 import { canonical, domain } from './insight.js'
+import { classifyEquipment } from './equipment.js'
+import { equipmentPrefix } from './intel.js'
 
 const stamp = (s) => (s && Number.isFinite(+new Date(s)) ? new Date(s).toISOString().slice(0, 10) : '')
 const relevant =
-  /\b(tractor[s]?|agricultur\w*|farm(?:ing)?|ISOBUS|agtech|agri-tech|traktor\w*|tracteur\w*|Fendt|Deere|Kubota|AGCO|CLAAS|New Holland|Case IH)\b/i
+  /\b(?:tractors?|agricultur\w*|farm(?:ing)?|ISOBUS|agtech|agri-tech|traktor\w*|tracteur\w*|Fendt|Deere|Kubota|AGCO)\b/i
+const equipmentTopics =
+  /\b(?:harvesters?|harvesting machinery|combine[s]?|forage|balers?|sprayers?|seeders?|planters?|ploughs?|plows?|tillage|cultivators?|mowers?|spreaders?|headers?|threshers?|drills?|harrows?|implements?|Krone|Kuhn|Lemken|Amazone|Horsch|Kverneland|Pottinger|Pöttinger|Vaderstad|Väderstad|Grimme|Ropa|Holmer|MacDon|CLAAS|New Holland|Case IH)\b/i
+const agriculturalMachinery =
+  /\b(?:ag(?:ricultural)?[- ](?:machinery|equipment|engines?|regulations?|OEMs?)|farm[- ](?:machinery|equipment|engines?)|(?:agriculture|farming) (?:equipment|machinery|OEMs?))\b/i
+const machineryEntry = (doc) =>
+  agriculturalMachinery.test(doc.text) || classifyEquipment({ title: doc.title, body: doc.text }).length > 0
 function entry({ url, title, date, summary = '', kind, file, links = [], raw, bytes }) {
   url = canonical(url)
   if (!url || typeof title !== 'string' || !clean(title)) return
@@ -54,12 +62,15 @@ export function syndication(bytes, file) {
   if (!docs.length) throw Error('订阅为空或无有效 HTTPS 条目')
   return docs
 }
-function feed(name, url, scope) {
+function feed(name, url, scope, accept) {
   return {
     name,
     url,
     scope,
-    scan: async ({ get, save }) => syndication(await get(url), url).forEach(save),
+    async scan({ get, save }) {
+      const docs = syndication(await get(url), url)
+      for (const doc of docs) if (!accept || accept(doc)) save(doc)
+    },
   }
 }
 const cema = 'https://www.cema-agri.org/'
@@ -73,7 +84,7 @@ export async function association({ get, save }) {
     ...paths.filter((u) => u.includes('/17-')).slice(0, 3),
     ...paths.filter((u) => u.includes('/18-')).slice(0, 1),
     ...paths
-      .filter((u) => u.includes('/31-') && /market|tractor|machinery|registration/i.test(u))
+      .filter((u) => u.includes('/31-') && /market|tractor|machinery|registration|harvester|implement|sprayer|combine|nrmm/i.test(u))
       .slice(0, 1),
   ]
   if (!selected.length) throw Error('协会主页未找到可读条目')
@@ -105,29 +116,43 @@ export async function association({ get, save }) {
   }
   if (failed) throw Error('协会文章未完整读取 · ' + failed + '/' + selected.length)
 }
-const uk =
-  'https://www.gov.uk/api/search.json?q=agricultural+tractors&count=30&fields=title,link,description,public_timestamp,format'
+const governmentQuery = (q) =>
+  'https://www.gov.uk/api/search.json?' +
+  new URLSearchParams({ q }) +
+  '&count=30&fields=title,link,description,public_timestamp,format'
+const governmentTerms = [
+  'agricultural tractors',
+  'agricultural machinery harvester',
+]
 async function government({ get, save }) {
-  const { results } = JSON.parse(await get(uk))
-  if (!results?.length) throw Error('政策检索未返回结果')
-  for (const raw of results) {
-    if (
-      !/tractor[s]?\b/i.test(raw.title + ' ' + raw.description) ||
-      /tribunal|driving test/i.test(raw.title)
-    )
-      continue
-    if (!/^\/[a-z0-9-]/.test(raw.link)) continue
-    const d = entry({
-      file: uk,
-      raw,
-      url: 'https://www.gov.uk' + raw.link,
-      title: raw.title,
-      date: stamp(raw.public_timestamp),
-      summary: raw.description || '',
-      kind: '政府索引',
-    })
-    if (d) save(d)
+  const docs = new Map()
+  let found = false
+  for (const term of governmentTerms) {
+    const file = governmentQuery(term)
+    const { results } = JSON.parse(await get(file))
+    if (!Array.isArray(results)) throw Error('政策检索格式变化')
+    found ||= results.length > 0
+    for (const raw of results) {
+      if (
+        !/\b(?:tractors?|harvesters?|agricultural machinery|implements?|sprayers?|tillage|balers?)\b/i.test(raw.title + ' ' + raw.description) ||
+        /tribunal|driving test/i.test(raw.title)
+      )
+        continue
+      if (!/^\/[a-z0-9-]/.test(raw.link)) continue
+      const d = entry({
+        file,
+        raw,
+        url: 'https://www.gov.uk' + raw.link,
+        title: raw.title,
+        date: stamp(raw.public_timestamp),
+        summary: raw.description || '',
+        kind: '政府索引',
+      })
+      if (d && !docs.has(d.url)) docs.set(d.url, d)
+    }
   }
+  if (!found) throw Error('政策检索未返回结果')
+  for (const doc of docs.values()) save(doc)
 }
 const cross = 'https://api.crossref.org/works'
 async function research({ get, save, plan }) {
@@ -136,7 +161,7 @@ async function research({ get, save, plan }) {
     cross +
     '?' +
     new URLSearchParams({
-      'query.title': 'agricultural tractor ' + term,
+      'query.title': equipmentPrefix(term) + (term ? ' ' + term : ''),
       filter:
         'from-pub-date:' + stamp(Date.now() - 150 * 86400000) + ',until-pub-date:' + stamp(Date.now()),
       select: 'title,DOI,published,container-title,publisher',
@@ -147,7 +172,7 @@ async function research({ get, save, plan }) {
   for (const raw of result.message.items) {
     const title = raw.title?.[0] || ''
     if (
-      !/\btractors?\b/i.test(title) ||
+      !(agriculturalMachinery.test(title) || classifyEquipment({ title }).length) ||
       /semi.trailer|tractor.trailer|histor|1930s/i.test(title) ||
       !/^10\.\d+\//.test(raw.DOI)
     )
@@ -209,7 +234,7 @@ export async function search({ get, save, plan }, mode, service = searchService(
     const title = clean(String(row.title || ''))
     const desc = html(String(row.description || row.content || '').slice(0, 2500)).text
     if (
-      !relevant.test(title + ' ' + desc) ||
+      !(relevant.test(title + ' ' + desc) || equipmentTopics.test(title + ' ' + desc)) ||
       /semi.truck|tractor.trailer|truck tractor|lawn tractor/i.test(title)
     )
       continue
@@ -229,7 +254,7 @@ export const channels = {
   CEMA: {
     name: 'CEMA · 欧洲农机协会',
     url: cema,
-    scope: '市场景气、技术指南和政策立场，读取主页精选文章',
+    scope: '拖拉机、收获机、农机具与非道路机械的市场、技术指南和政策立场，读取主页精选文章',
     scan: association,
   },
   AGCO: feed(
@@ -245,30 +270,51 @@ export const channels = {
   FUTURE: {
     name: 'Future Farming · 专题检索',
     url: 'https://www.futurefarming.com/',
-    scope: '检索拖拉机及轮换研发主题，读取 RSS 摘录和引用域名',
+    scope: '检索拖拉机、收获机和农机具的轮换研发主题，读取 RSS 摘录和引用域名',
     async scan({ get, save, plan }) {
       const q = plan('press')
       const file = this.url + '?s=' + encodeURIComponent(q) + '&feed=rss2'
       for (const d of syndication(await get(file), file)) {
         if (
-          /tractors?|agbot|robot|autonom|ISOBUS|machinery|powertrain|weeder|agxeed|implement|GNSS|Fendt|Deere/i.test(
-            d.text,
-          )
+          equipmentTopics.test(d.text) ||
+          /tractors?|agbot|robot|autonom|ISOBUS|machinery|powertrain|weeder|agxeed|GNSS|Fendt|Deere/i.test(d.text)
         )
           save(d)
       }
     },
   },
+  PROFI: feed(
+    'Profi · 欧洲农机评测',
+    'https://www.profi.co.uk/feed/',
+    '拖拉机、收获机与耕播植保打捆机具评测和新品 RSS',
+  ),
+  FUTURE_MACH: feed(
+    'Future Farming · 农机装备',
+    'https://www.futurefarming.com/machinery/feed/',
+    '整机、收获机、喷雾植保与农机具专题 RSS',
+  ),
+  FARM_PROGRESS: feed(
+    'Farm Progress · 北美农机',
+    'https://www.farmprogress.com/rss.xml',
+    '北美拖拉机、联合收获机、播种耕整机具与排放法规资讯（自动过滤农机条目）',
+    machineryEntry,
+  ),
+  OEM_OFF_HWY: feed(
+    'OEM Off-Highway · 非道路整机',
+    'https://www.oemoffhighway.com/rss',
+    '非道路农机整机、收获机动力系统、排放与智能化资讯（自动过滤农业机械条目）',
+    machineryEntry,
+  ),
   GOVUK: {
     name: 'GOV.UK · 政策检索',
-    url: uk,
-    scope: '英国政府站内相关性前 30 条，公开时间不代表生效日',
+    url: governmentQuery(governmentTerms[0]),
+    scope: '英国政府拖拉机、收获机及农机具检索，每组前 30 条，公开时间不代表生效日',
     scan: government,
   },
   RESEARCH: {
     name: 'Crossref · 技术文献',
     url: 'https://www.crossref.org/',
-    scope: '近 150 天拖拉机技术论文，轮换主题，限题录和 DOI',
+    scope: '近 150 天拖拉机、联合收获机与农机具技术论文，轮换主题，限题录和 DOI',
     scan: research,
   },
 }

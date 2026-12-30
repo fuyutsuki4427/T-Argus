@@ -8,9 +8,29 @@ import { hash, compare, hints } from './content.js'
 import { trackingSchema, registerTracking, backfill, regulationInfo } from './tracking.js'
 import { configuredModel } from './relay.js'
 import { loadAiConfig } from './settings.js'
+import { classifyEquipment, parseDomains } from './equipment.js'
 
 export const now = () => new Date().toISOString()
 const localOnly = (source, key) => source === 'OECD' && key === 'amendments'
+function backfillDomains({ db, all, exec }) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    if (!all('PRAGMA table_info(version)').some(({ name }) => name === 'domains'))
+      db.exec("ALTER TABLE version ADD COLUMN domains TEXT DEFAULT ''")
+    for (;;) {
+      const rows = all(`SELECT v.id,v.source,v.ref,v.title,v.kind,v.bases,v.file,v.body,i.tags
+        FROM version v LEFT JOIN intel i ON i.vid=v.id
+        WHERE v.domains IS NULL OR v.domains='' ORDER BY v.id LIMIT 50`)
+      if (!rows.length) break
+      for (const row of rows)
+        exec('UPDATE version SET domains=? WHERE id=?', JSON.stringify(classifyEquipment(row)), row.id)
+    }
+    db.exec('COMMIT')
+  } catch (e) {
+    db.exec('ROLLBACK')
+    throw e
+  }
+}
 export function openStore(dir) {
   mkdirSync(dir, { recursive: true })
   const db = new DatabaseSync(join(dir, 'argus.db'))
@@ -26,7 +46,8 @@ export function openStore(dir) {
     CREATE TABLE IF NOT EXISTS version(
       id INTEGER PRIMARY KEY,source TEXT,doc TEXT,ref TEXT,title TEXT,kind TEXT,date TEXT,bases TEXT,
       captured TEXT,url TEXT,file TEXT,ext TEXT,sha TEXT,body TEXT,digest TEXT,prev INTEGER,
-      event TEXT,reviewed INTEGER DEFAULT 0,memo TEXT DEFAULT '',pending INTEGER DEFAULT 0);
+      event TEXT,reviewed INTEGER DEFAULT 0,memo TEXT DEFAULT '',pending INTEGER DEFAULT 0,
+      domains TEXT DEFAULT '');
     CREATE INDEX IF NOT EXISTS chain ON version(source,doc,id DESC);
     CREATE TABLE IF NOT EXISTS job(
       id INTEGER PRIMARY KEY,vid INTEGER,kind TEXT,status TEXT DEFAULT '等待',tries INTEGER DEFAULT 0,
@@ -53,6 +74,7 @@ export function openStore(dir) {
   const one = (sql, ...args) => db.prepare(sql).get(...args)
   const exec = (sql, ...args) => db.prepare(sql).run(...args)
   backfill({ db, all, one, exec })
+  backfillDomains({ db, all, exec })
   for (const s of Object.keys(sources)) exec('INSERT OR IGNORE INTO feed(source) VALUES (?)', s)
   const latest = (source, key) =>
     one(
@@ -65,7 +87,23 @@ export function openStore(dir) {
     const old = latest(source, d.key),
       digest = hash(d.text),
       sha = hash(d.bytes)
-    if (old?.digest === digest && old.ref === d.ref) return
+    const domains = JSON.stringify(classifyEquipment({
+      source,
+      ref: d.ref,
+      title: d.title,
+      kind: d.kind,
+      bases: d.bases,
+      file: d.file || d.url,
+      body: d.text,
+    }))
+    if (old?.digest === digest && old.ref === d.ref) {
+      if (source === 'ISO' && d.bases)
+        exec(
+          "UPDATE version SET bases=?,domains=? WHERE id=? AND coalesce(bases,'')<>?",
+          d.bases, domains, old.id, d.bases,
+        )
+      return
+    }
     const enrich = old?.pending && old.ref === d.ref && d.ext !== 'json'
     const event = enrich ? '补全原文' : baseline ? '建档' : old ? '变更' : '新增'
     db.exec('BEGIN IMMEDIATE')
@@ -73,8 +111,8 @@ export function openStore(dir) {
       exec('INSERT OR IGNORE INTO blob VALUES (?,?)', sha, d.bytes)
       const id = exec(
         `INSERT INTO version
-        (source,doc,ref,title,kind,date,bases,captured,url,file,ext,sha,body,digest,prev,event,pending)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        (source,doc,ref,title,kind,date,bases,captured,url,file,ext,sha,body,digest,prev,event,pending,domains)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         source,
         d.key,
         d.ref,
@@ -92,6 +130,7 @@ export function openStore(dir) {
         old?.id ?? null,
         event,
         d.pending || 0,
+        domains,
       ).lastInsertRowid
       registerTracking({ exec }, id, source, d)
       const intel = sources[source]?.intel
@@ -129,8 +168,10 @@ export function openStore(dir) {
     )
     const report = one('SELECT * FROM analysis WHERE vid=?', id)
     const intel = story({ all, one }, id)
+    const domains = parseDomains(v.domains)
     return {
       ...v,
+      domains: domains.length ? domains : classifyEquipment({ ...v, tags: intel?.tags }),
       intel,
       coverage: intel ? [] : coverage({ all }, v),
       ...(intel ? { related: related({ all }, { ...v, intel }) } : regulationInfo({ all, one }, v)),

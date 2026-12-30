@@ -17,7 +17,7 @@ export const sources = {
   EU: {
     name: '欧盟 · CELLAR',
     url: 'https://op.europa.eu/en/web/cellar',
-    scope: '6 项法规的英文修订、勘误、提案与合并文本',
+    scope: '9 项欧盟农机法规的英文修订、勘误、提案与合并文本，覆盖拖拉机、收获机、非道路移动机械与农机具',
     scan: europe,
   },
   EAEU: {
@@ -35,15 +35,14 @@ export const sources = {
   ISO: {
     name: useDataset ? 'ISO · Open Data' : 'ISO · 标准目录',
     url: useDataset ? 'https://www.iso.org/open-data.html' : catalogues[0],
-    scope: useDataset
-      ? 'Open Data · 项目阶段、版本与替代关系，仅元数据'
-      : 'ICS 65.060.10 及 TC 23/SC 2、3、4 · 编号、标题和阶段，不含标准正文',
+    scope: 'ICS 65.060.01/.10/.20/.30/.40/.50 及 TC 23/SC 2、3、4 · ' +
+      (useDataset ? 'Open Data 项目阶段、版本与替代关系，仅元数据' : '编号、标题和阶段，不含标准正文'),
     scan: useDataset ? standards : (args) => scanCatalogues({ get: download, ...args }),
   },
   WTO: {
     name: 'WTO · ePing',
     url: 'https://eping.wto.org/en/Search',
-    scope: 'SPS/TBT 通报、官方 PDF 附件、引用文件跟踪与评议时限',
+    scope: '拖拉机、收获机与农机具的 SPS/TBT 通报、官方 PDF 附件、引用文件跟踪与评议时限',
     scan: (args) => scanNotifications({ get: download, ...args }),
   },
   SC19: {
@@ -123,19 +122,20 @@ export function euDocuments(rows) {
   for (const r of rows) {
     const id = r.id.value,
       base = r.base.value,
-      rel = r.rel.value.split('#').pop()
-    const consolidated = rel.startsWith('act_consolidated')
+      rel = r.rel?.value.split('#').pop()
+    const consolidated = rel?.startsWith('act_consolidated')
     if (consolidated && !id.startsWith('0' + base.slice(1) + '-')) continue
     const doc = docs.get(id) || {
       key: consolidated ? id.split('-')[0] : id,
       ref: id,
       date: r.date.value,
       title: clean(r.title.value),
-      kind: consolidated ? '合并文本' : labels[rel] || '关联文件',
+      kind: consolidated ? '合并文本' : rel ? labels[rel] || '关联文件' : '基础法规',
       bases: new Set(),
       url: 'https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:' + encodeURIComponent(id),
     }
     doc.bases.add(base)
+    if (!rel) doc.kind = '基础法规'
     const item = cellarFile(r)
     if (item) doc[item.ext] = item.file
     docs.set(id, doc)
@@ -166,10 +166,11 @@ async function europe({ save, latest, baseline, get = download }) {
   let initial = 0
   for (const d of docs) {
     const last = latest(d.key)
-    if (last?.date > d.date) continue
+    const upgradeBase = d.kind === '基础法规' && last?.ext === 'json'
+    if (last?.date > d.date && !upgradeBase) continue
     if (last?.ref === d.ref && last.file === d[last.ext] && last.ext !== 'json') continue
-    if (last?.ext === 'json' && !last.pending) continue
-    const needsText = d.kind === '合并文本' || initial++ < 4 || !baseline
+    if (last?.ext === 'json' && !last.pending && !upgradeBase) continue
+    const needsText = d.kind === '合并文本' || d.kind === '基础法规' || initial++ < 4 || !baseline
     if (errors.length >= 4 && needsText) continue
     try {
       if (!d.file || !needsText) throw Error('仅有目录记录')
@@ -246,7 +247,8 @@ async function eurasia({ save, get = download }) {
   })
 }
 
-const relevant = /\btractors?\b|agricultural and forestry vehicles|трактор|tracteur|65\.060\.10/i
+const relevant =
+  /\b(?:tractors?|harvesters?|harvesting (?:machinery|equipment)|threshers?|agricultural (?:implements?|machinery|equipment|mowers?)|forestry machinery|sprayers?|seeders?|planters?|seed drills?|ploughs?|plows?|tillage|harrows?|cultivators?|balers?|(?:fertili[sz]er|manure) spreaders?|interchangeable towed equipment)\b|agricultural and forestry vehicles|трактор|tracteur|65\.060\.(?:01|10|20|30|40|50)\b/i
 export function standard(line) {
   const r = JSON.parse(line)
   if (!relevant.test(r.title?.en + ' ' + r.icsCode)) return
@@ -268,6 +270,8 @@ export function standard(line) {
     title: r.title.en,
     date: r.publicationDate || '',
     kind: '标准元数据',
+    bases: (String(r.icsCode ?? '').match(/\b65\.060\.(?:01|10|20|30|40|50)\b/g) || [])
+      .map((code) => 'ICS ' + code).join(' · '),
     url: 'https://www.iso.org/standard/' + encodeURIComponent(r.id) + '.html',
     file: iso,
     text,

@@ -26,8 +26,8 @@ export function readLines(rows, { keyword, start, offset }, limit = 3000) {
   return output.join('\n') || '无结果'
 }
 
-const tractor =
-  /\b(?:tractors?|traktor(?:en)?|tracteurs?|tractores|UTTO|wet brakes?)\b|agricol|forstwirtschaft|трактор|拖拉机/i
+const equipment =
+  /\b(?:tractors?|traktor(?:en)?|tracteurs?|tractores|UTTO|wet brakes?|harvesters?|combines?|sprayers?|seeders?|planters?|ploughs?|plows?|tillage|balers?|mowers?|agricultural implements?|NRMM|2023\/1230|2025\/14)\b|agricol|forstwirtschaft|трактор|拖拉机|收获机|农机具/i
 const technical =
   /Table(?:au)? \d|Tabelle \d|performance levels|viscosity|remorques?|anhäng|brems|freinage|cybers|software.update|coupling|attelage|sattelkupp|übergangs/i
 export function fileIndex(rows) {
@@ -38,11 +38,11 @@ export function fileIndex(rows) {
     const marker = /^〔PDF (\d+)〕$/.exec(line)
     if (marker) page = Number(marker[1])
     if (line.includes('.....')) continue
-    const list = tractor.test(line) ? focused : technical.test(line) ? supporting : null
+    const list = equipment.test(line) ? focused : technical.test(line) ? supporting : null
     if (!list || i - (list.at(-1)?.index ?? -9) < 9) continue
     list.push({ index: i, text: (page ? 'p' + page + ' ' : '') + 'L' + (i + 1) + ' ' + line.slice(0, 100) })
   }
-  // Keep hits from later annexes even when the introduction mentions tractors repeatedly.
+  // Keep hits from later annexes even when the introduction repeats equipment terms.
   const sample = (hits, limit) =>
     hits.length <= limit
       ? hits
