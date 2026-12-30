@@ -74,6 +74,20 @@
                 <option value="reviewed">已复核</option>
               </select>
             </div>
+            <div class="sort-row">
+              <label for="sort" class="sort-label">排序</label>
+              <select id="sort" aria-label="排序方式"></select>
+              <button
+                type="button"
+                id="sort-flip"
+                class="sort-flip"
+                title="切换发布日期升序或降序"
+                aria-label="切换发布日期升降序"
+                hidden
+              >
+                ↓
+              </button>
+            </div>
             <div id="quick-chips" class="quick-chips" role="group" aria-label="快捷筛选"></div>
             <div id="active-filters" class="active-filters" hidden></div>
           </div>

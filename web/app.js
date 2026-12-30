@@ -113,9 +113,164 @@ let page = 'docs',
   wasPatrolActive = false,
   lastPatrolNoticeId = 0,
   feedsFilter = 'all'
+const DEFAULT_SORT = { docs: 'date_desc', intel: 'score_desc' }
+const SORT_OPTIONS = {
+  docs: {
+    date_desc: '最新发布优先',
+    date_asc: '最早发布优先',
+    captured_desc: '最近入库 / 变更',
+    todo_first: '待复核 / 变更优先',
+    due_asc: '到期节点优先',
+    source_ref: '按来源与编号',
+  },
+  intel: {
+    score_desc: '综合评分优先',
+    date_desc: '最新发布优先',
+    date_asc: '最早发布优先',
+    captured_desc: '最近入库优先',
+    todo_first: '待复核优先',
+  },
+}
+const SORT_KEY_PREFIX = 'argus_sort_'
+const getSavedSort = (p) => {
+  const opts = SORT_OPTIONS[p]
+  const fallback = DEFAULT_SORT[p] || 'date_desc'
+  if (!opts) return fallback
+  try {
+    const val = localStorage.getItem(SORT_KEY_PREFIX + p)
+    return val && Object.hasOwn(opts, val) ? val : fallback
+  } catch {
+    return fallback
+  }
+}
+const setSavedSort = (p, val) => {
+  try {
+    if (!val || val === DEFAULT_SORT[p]) localStorage.removeItem(SORT_KEY_PREFIX + p)
+    else localStorage.setItem(SORT_KEY_PREFIX + p, val)
+  } catch {}
+}
 const viewState = {
-  docs: { query: '', source: '', scope: '', domain: '', selected: undefined, scroll: 0 },
-  intel: { query: '', source: '', scope: '', domain: '', selected: undefined, scroll: 0 },
+  docs: {
+    query: '',
+    source: '',
+    scope: '',
+    domain: '',
+    sort: getSavedSort('docs'),
+    autoDueSort: false,
+    selected: undefined,
+    scroll: 0,
+  },
+  intel: {
+    query: '',
+    source: '',
+    scope: '',
+    domain: '',
+    sort: getSavedSort('intel'),
+    autoDueSort: false,
+    selected: undefined,
+    scroll: 0,
+  },
+}
+const PRECISION_RANK = { day: 3, month: 2, year: 1, none: 0 }
+function docSortDate(d) {
+  return typeof d?.sortDate === 'string' ? d.sortDate : d?.date || ''
+}
+function docDatePrecision(d) {
+  if (d?.datePrecision) return d.datePrecision
+  if (!d?.date) return 'none'
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d.date)) return 'day'
+  if (/^\d{4}-\d{2}$/.test(d.date)) return 'month'
+  if (/^\d{4}$/.test(d.date)) return 'year'
+  return 'none'
+}
+function compareDateDesc(a, b) {
+  const ad = docSortDate(a),
+    bd = docSortDate(b)
+  if (!!ad !== !!bd) return ad ? -1 : 1
+  if (ad && bd) {
+    const cmp = bd.localeCompare(ad)
+    if (cmp) return cmp
+  }
+  return (PRECISION_RANK[docDatePrecision(b)] || 0) - (PRECISION_RANK[docDatePrecision(a)] || 0)
+}
+function compareDateAsc(a, b) {
+  const ad = docSortDate(a),
+    bd = docSortDate(b)
+  if (!!ad !== !!bd) return ad ? -1 : 1
+  if (ad && bd) {
+    const cmp = ad.localeCompare(bd)
+    if (cmp) return cmp
+  }
+  return (PRECISION_RANK[docDatePrecision(a)] || 0) - (PRECISION_RANK[docDatePrecision(b)] || 0)
+}
+function compareDocsClient(a, b, mode = 'date_desc') {
+  const ac = a.captured || '',
+    bc = b.captured || ''
+  const aRev = a.event === '变更' ? 1 : 0,
+    bRev = b.event === '变更' ? 1 : 0
+  if (mode === 'date_asc') {
+    return compareDateAsc(a, b) || ac.localeCompare(bc) || a.id - b.id
+  }
+  if (mode === 'captured_desc') {
+    return (
+      bc.slice(0, 10).localeCompare(ac.slice(0, 10)) ||
+      bRev - aRev ||
+      compareDateDesc(a, b) ||
+      bc.localeCompare(ac) ||
+      b.id - a.id
+    )
+  }
+  if (mode === 'todo_first') {
+    return (
+      (pending(b) ? 1 : 0) - (pending(a) ? 1 : 0) ||
+      bRev - aRev ||
+      (b.score || 0) - (a.score || 0) ||
+      compareDateDesc(a, b) ||
+      bc.localeCompare(ac) ||
+      b.id - a.id
+    )
+  }
+  if (mode === 'due_asc') {
+    const aDue = a.nextDate || '',
+      bDue = b.nextDate || ''
+    if (!!aDue !== !!bDue) return aDue ? -1 : 1
+    if (aDue && bDue) {
+      const cmp = aDue.localeCompare(bDue)
+      if (cmp) return cmp
+    }
+    return compareDateDesc(a, b) || bc.localeCompare(ac) || b.id - a.id
+  }
+  if (mode === 'source_ref') {
+    return (
+      (a.source || '').localeCompare(b.source || '') ||
+      (a.ref || '').localeCompare(b.ref || '', undefined, { numeric: true, sensitivity: 'base' }) ||
+      compareDateDesc(a, b) ||
+      b.id - a.id
+    )
+  }
+  if (mode === 'score_desc') {
+    return (b.score ?? -1) - (a.score ?? -1) || compareDateDesc(a, b) || bc.localeCompare(ac) || b.id - a.id
+  }
+  return compareDateDesc(a, b) || bc.localeCompare(ac) || b.id - a.id
+}
+function docDateDisplay(d, sortMode) {
+  const pub = d.date
+    ? d.date
+    : d.sortDate && docDatePrecision(d) === 'year'
+      ? d.sortDate.slice(0, 4) + ' 年'
+      : /^标准目录 · [1-5]\d\./.test(d.kind)
+        ? '在研草案'
+        : '日期待核'
+  const cap = (d.captured || '').slice(0, 10)
+  if (sortMode === 'captured_desc' && cap) {
+    const text = pub !== '日期待核' ? `${pub} · 入库 ${cap.slice(5)}` : `入库 ${cap}`
+    return { text, title: `发布时间：${pub} / 入库日期：${cap}` }
+  }
+  const title =
+    d.datePrecision === 'year' && !d.date
+      ? `由编号或标题识别的年份：${pub}（入库 ${cap}）`
+      : `发布时间：${pub}${cap ? '（入库 ' + cap + '）' : ''}`
+  return { text: pub, title }
 }
 const DOMAIN_META = {
   tractor: { label: '拖拉机', cls: 'domain-tractor' },
@@ -460,12 +615,35 @@ function latestStories(docs) {
   }
   return [...grouped.values()]
 }
+function currentSort() {
+  const p = desk() ? page : 'docs'
+  const opts = SORT_OPTIONS[p]
+  const elVal = $('#sort')?.value
+  if (elVal && Object.hasOwn(opts, elVal)) return elVal
+  const vsVal = viewState[p]?.sort
+  if (vsVal && Object.hasOwn(opts, vsVal)) return vsVal
+  return DEFAULT_SORT[p]
+}
+function syncSortFlip() {
+  const btn = $('#sort-flip')
+  if (!btn) return
+  const mode = currentSort()
+  if (mode === 'date_desc' || mode === 'date_asc') {
+    btn.hidden = false
+    btn.textContent = mode === 'date_desc' ? '↓' : '↑'
+    btn.title = mode === 'date_desc' ? '当前：最新发布优先，点击切换最早发布优先' : '当前：最早发布优先，点击切换最新发布优先'
+    btn.setAttribute('aria-label', btn.title)
+  } else {
+    btn.hidden = true
+  }
+}
 function saveViewState() {
   if (!desk()) return
   const vs = viewState[page]
   vs.query = $('#query')?.value || ''
   vs.source = $('#source')?.value || ''
   vs.scope = $('#scope')?.value || ''
+  vs.sort = currentSort()
   vs.selected = selected
   vs.scroll = $('#list')?.scrollTop || 0
 }
@@ -475,9 +653,8 @@ function syncQuickChips() {
   const current = $('#scope')?.value || ''
   const chips = intelPage()
     ? [
-        ['', '综合优先'],
+        ['', '全部'],
         ['high', '高分 ≥65'],
-        ['recent', '最新'],
         ['todo', '待复核'],
         ['all', '展开全部'],
       ]
@@ -536,9 +713,8 @@ function controls(restore = true) {
   const categories = ['政策动向', '标准进展', '竞品动态', '技术趋势', '市场信息', '行业新闻']
   const choices = intel
     ? {
-        '': '综合优先级',
+        '': '全部情报',
         high: '优先关注 ≥65',
-        recent: '按日期排序',
         ...Object.fromEntries(categories.map((c) => [c, c])),
         todo: '待复核更新',
         all: '全部证据（展开）',
@@ -555,6 +731,17 @@ function controls(restore = true) {
   $('#scope').innerHTML = Object.entries(choices)
     .map(([k, label]) => '<option value="' + k + '">' + label + '</option>')
     .join('')
+  const sortChoices = SORT_OPTIONS[page]
+  $('#sort').innerHTML = Object.entries(sortChoices)
+    .map(([k, label]) => '<option value="' + k + '">' + label + '</option>')
+    .join('')
+  if (!restore && vs.autoDueSort) {
+    vs.sort = DEFAULT_SORT[page]
+    vs.autoDueSort = false
+  }
+  const validSort = Object.hasOwn(sortChoices, vs.sort) ? vs.sort : DEFAULT_SORT[page]
+  $('#sort').value = validSort
+  vs.sort = validSort
   if (restore) {
     $('#query').value = vs.query || ''
     $('#source').value = sources.includes(vs.source) ? vs.source : ''
@@ -570,6 +757,7 @@ function controls(restore = true) {
   $('#query').setAttribute('aria-label', $('#query').placeholder)
   syncClearBtn()
   syncQuickChips()
+  syncSortFlip()
   renderDomainBar()
   renderActiveFilters()
 }
@@ -577,6 +765,7 @@ function baseFilteredDocs(ignoreDomain = false) {
   const q = $('#query').value.trim().toLowerCase(),
     src = $('#source').value,
     scope = $('#scope').value,
+    sortMode = currentSort(),
     activeDomain = desk() ? viewState[page].domain || '' : ''
   const pool = state.docs.filter(
     (d) =>
@@ -586,7 +775,6 @@ function baseFilteredDocs(ignoreDomain = false) {
         d.category === scope ||
         {
           all: true,
-          recent: true,
           high: priority(d),
           draft: /^标准目录 · [1-5]\d\./.test(d.kind),
           due: ['紧急', '优先'].includes(d.priority),
@@ -602,12 +790,7 @@ function baseFilteredDocs(ignoreDomain = false) {
   )
   const merged = intelPage() && scope !== 'all' ? latestStories(pool) : pool
   const filtered = ignoreDomain ? merged : merged.filter((d) => matchesDomain(d, activeDomain))
-  if (!intelPage())
-    return scope === 'due' ? filtered.sort((a, b) => a.nextDate.localeCompare(b.nextDate)) : filtered
-  return filtered.sort(
-    (a, b) =>
-      (scope === 'recent' ? 0 : b.score - a.score) || b.date.localeCompare(a.date) || b.id - a.id,
-  )
+  return [...filtered].sort((a, b) => compareDocsClient(a, b, sortMode))
 }
 function visible() {
   return baseFilteredDocs(false)
@@ -649,7 +832,9 @@ function renderActiveFilters() {
   const q = $('#query').value.trim(),
     src = $('#source').value,
     scope = $('#scope').value,
-    dom = viewState[page].domain || ''
+    dom = viewState[page].domain || '',
+    sortMode = currentSort(),
+    defaultSort = DEFAULT_SORT[page]
   const chips = []
   if (dom) {
     const label = DOMAIN_META[dom]?.label || dom
@@ -661,6 +846,10 @@ function renderActiveFilters() {
   if (scope) {
     const opt = $('#scope')?.selectedOptions?.[0]?.textContent || scope
     chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="scope">筛选：${esc(opt)} ×</button>`)
+  }
+  if (sortMode && sortMode !== defaultSort) {
+    const sortLabel = SORT_OPTIONS[page]?.[sortMode] || sortMode
+    chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="sort">排序：${esc(sortLabel)} ×</button>`)
   }
   if (q) {
     chips.push(`<button type="button" class="active-filter-chip" data-clear-filter="query">关键词：${esc(q.slice(0, 18))} ×</button>`)
@@ -678,14 +867,23 @@ function renderActiveFilters() {
 function list() {
   const docs = visible()
   const dom = desk() ? viewState[page].domain || '' : ''
-  const hasFilter = !!($('#query').value.trim() || $('#source').value || $('#scope').value || dom)
+  const sortMode = currentSort()
+  const sortLabel = SORT_OPTIONS[desk() ? page : 'docs']?.[sortMode] || ''
+  const hasFilter = !!(
+    $('#query').value.trim() ||
+    $('#source').value ||
+    $('#scope').value ||
+    dom ||
+    (desk() && sortMode !== DEFAULT_SORT[page])
+  )
   const domNote = dom ? ' · ' + (DOMAIN_META[dom]?.label || dom) : ''
+  const sortNote = sortLabel ? ' · ' + sortLabel : ''
   const countHtml =
     '<div class="count">' +
     docs.length +
     (intelPage() && $('#scope').value !== 'all'
-      ? ' 条情报' + domNote + ' · 已合并相似报道</div>'
-      : ' 条版本记录' + domNote + '</div>')
+      ? ' 条情报' + domNote + sortNote + ' · 已合并相似报道</div>'
+      : ' 条版本记录' + domNote + sortNote + '</div>')
   if (!docs.length) {
     $('#list').innerHTML =
       countHtml +
@@ -695,21 +893,23 @@ function list() {
   $('#list').innerHTML =
     countHtml +
     docs
-      .map(
-        (d) => `
+      .map((d) => {
+        const dt = docDateDisplay(d, sortMode)
+        return `
     <button class="entry ${d.id === selected ? 'active' : ''}" data-id="${d.id}">
-    <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + esc(d.kind)} <time>${esc(d.date || (d.cluster ? '日期待核' : d.captured.slice(0, 10)))}</time></div>
+    <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + esc(d.kind)} <time title="${esc(dt.title)}">${esc(dt.text)}</time></div>
     <strong>${esc(name(d))}</strong>
     <div class="row"><code>${esc(d.ref)}</code><span>${d.reviewed ? '已复核' : pending(d) ? '● ' + esc(d.event) : d.cluster ? esc(d.kind) : d.fileCount ? d.fileCount + ' 份文件' : d.ext === 'json' ? '元数据' : d.prev ? '可对比' : '建档'}</span></div>
     ${domainBadgesHtml(d)}
     ${d.nextDate ? '<div class="due">' + priorityBadge(d.priority) + ' ' + esc(d.stage) + '</div>' : ''}
-    </button>`,
-      )
+    </button>`
+      })
       .join('')
 }
 function filter() {
   syncClearBtn()
   syncQuickChips()
+  syncSortFlip()
   saveViewState()
   renderDomainBar()
   renderActiveFilters()
@@ -1664,9 +1864,38 @@ async function refresh() {
   } else other()
   syncClockTicker()
 }
-$('#query').oninput = $('#source').onchange = $('#scope').onchange = () => {
+function handleScopeAutoSort() {
+  if (!desk() || intelPage()) return
+  const vs = viewState[page]
+  if ($('#scope').value === 'due') {
+    if ($('#sort').value === DEFAULT_SORT.docs) {
+      $('#sort').value = 'due_asc'
+      vs.sort = 'due_asc'
+      vs.autoDueSort = true
+    }
+  } else if (vs.autoDueSort) {
+    $('#sort').value = DEFAULT_SORT.docs
+    vs.sort = DEFAULT_SORT.docs
+    vs.autoDueSort = false
+  }
+}
+$('#query').oninput = $('#source').onchange = () => {
   filter()
   renderSummary()
+}
+$('#scope').onchange = () => {
+  handleScopeAutoSort()
+  filter()
+  renderSummary()
+}
+$('#sort').onchange = () => {
+  if (desk()) {
+    viewState[page].sort = $('#sort').value
+    viewState[page].autoDueSort = false
+    setSavedSort(page, $('#sort').value)
+  }
+  filter()
+  $('#list').scrollTop = 0
 }
 window.addEventListener('popstate', () => {
   if (mobileDetailOpen && isMobile()) setMobileDetail(false, false)
@@ -1691,11 +1920,33 @@ document.addEventListener('click', async (e) => {
     $('#query').focus()
     return
   }
+  if (b.id === 'sort-flip') {
+    const mode = currentSort()
+    if (mode === 'date_desc' || mode === 'date_asc') {
+      const next = mode === 'date_desc' ? 'date_asc' : 'date_desc'
+      $('#sort').value = next
+      if (desk()) {
+        viewState[page].sort = next
+        viewState[page].autoDueSort = false
+        setSavedSort(page, next)
+      }
+      filter()
+      $('#list').scrollTop = 0
+    }
+    return
+  }
   if (a.resetFilters) {
     $('#query').value = ''
     $('#source').value = ''
     $('#scope').value = ''
-    if (desk()) viewState[page].domain = ''
+    if (desk()) {
+      viewState[page].domain = ''
+      viewState[page].autoDueSort = false
+      const def = DEFAULT_SORT[page]
+      $('#sort').value = def
+      viewState[page].sort = def
+      setSavedSort(page, def)
+    }
     filter()
     renderSummary()
     return
@@ -1703,7 +1954,17 @@ document.addEventListener('click', async (e) => {
   if (a.clearFilter) {
     if (a.clearFilter === 'domain' && desk()) viewState[page].domain = ''
     if (a.clearFilter === 'source') $('#source').value = ''
-    if (a.clearFilter === 'scope') $('#scope').value = ''
+    if (a.clearFilter === 'scope') {
+      $('#scope').value = ''
+      handleScopeAutoSort()
+    }
+    if (a.clearFilter === 'sort' && desk()) {
+      const def = DEFAULT_SORT[page]
+      $('#sort').value = def
+      viewState[page].sort = def
+      viewState[page].autoDueSort = false
+      setSavedSort(page, def)
+    }
     if (a.clearFilter === 'query') $('#query').value = ''
     filter()
     renderSummary()
@@ -1748,6 +2009,7 @@ document.addEventListener('click', async (e) => {
   }
   if (a.quickScope !== undefined) {
     $('#scope').value = a.quickScope
+    handleScopeAutoSort()
     filter()
     renderSummary()
     return
@@ -1841,8 +2103,10 @@ document.addEventListener('click', async (e) => {
     if (a.filter !== undefined) {
       $('#scope').value = a.filter
       $('#query').value = $('#source').value = ''
+      handleScopeAutoSort()
       syncClearBtn()
       syncQuickChips()
+      syncSortFlip()
       renderDomainBar()
       renderActiveFilters()
     }
@@ -1851,6 +2115,7 @@ document.addEventListener('click', async (e) => {
       viewState[page].domain = ''
       if (intelPage()) $('#scope').value = 'all'
       syncQuickChips()
+      syncSortFlip()
       renderDomainBar()
       renderActiveFilters()
       renderSummary()

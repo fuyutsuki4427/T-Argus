@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { openStore } from './store.js'
 import { sources } from './sources.js'
+import { inferDocDate, compareDocs, REG_SORT_MODES, INTEL_SORT_MODES } from './sorting.js'
 import { stats, fetchModels, testAiConnection } from './agent.js'
 import { createRunner } from './runner.js'
 import { hash } from './content.js'
@@ -59,6 +60,7 @@ function state() {
   return {
     explore: discovery(store),
     equipmentDomains: EQUIPMENT_DOMAINS,
+    sortModes: { docs: REG_SORT_MODES, intel: INTEL_SORT_MODES },
     feeds: all('SELECT * FROM feed')
       .filter((f) => Object.hasOwn(sources, f.source))
       .map((f) => ({ ...f, ...sources[f.source], domains: sourceDomains(f.source) })),
@@ -71,9 +73,9 @@ function state() {
       EXISTS(SELECT 1 FROM evidence WHERE vid=version.id AND prev IS NOT NULL) AS revised,
       EXISTS(SELECT 1 FROM analysis WHERE vid=version.id) AS analyzed
       FROM version LEFT JOIN intel i ON i.vid=version.id LEFT JOIN tracking t ON t.vid=version.id
-      ORDER BY (event!='建档') DESC, CASE WHEN event='建档' THEN date ELSE captured END DESC,id DESC`).map(
+      ORDER BY id DESC`).map(
       ({ dates, domains, ...row }) => {
-        const d = { ...row, domains: parseDomains(domains) }
+        const d = { ...row, domains: parseDomains(domains), ...inferDocDate(row) }
         if (!dates) return d
         const clock = timing(JSON.parse(dates))
         return {
@@ -84,7 +86,7 @@ function state() {
           day: clock?.today,
         }
       },
-    ),
+    ).sort((a, b) => compareDocs(a, b, 'date_desc')),
     runs: all('SELECT * FROM run ORDER BY id DESC LIMIT 100'),
     jobs: all(
       'SELECT job.*,ref FROM job JOIN version ON version.id=job.vid ORDER BY job.id DESC LIMIT 100',

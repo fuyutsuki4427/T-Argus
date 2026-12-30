@@ -56,9 +56,16 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
     ...input,
     key: 'machinery',
     title: 'Machinery Regulation',
+    date: '2026-03',
     ref: '32023R1230',
     text: 'Machinery Regulation',
   }, true)
+  const historical = s.save('WTO', notification({
+    id: '2',
+    documentSymbol: 'G/TBT/N/TZA/2',
+    title: 'Tractor oil',
+    distributionDate: '1996-06-12',
+  }, 'https://eping.wto.org'))
   s.db.close()
   const port = 48000 + Math.floor(Math.random() * 10000),
     pw = 'isolated-test-only'
@@ -114,6 +121,23 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   assert.equal((await fetch(url + 'evidence-raw/1')).status, 401)
   const first = await fetch(url + 'state', { headers })
   const firstBody = await first.json()
+  assert.deepEqual(firstBody.sortModes, {
+    docs: ['date_desc', 'date_asc', 'captured_desc', 'todo_first', 'due_asc', 'source_ref'],
+    intel: ['score_desc', 'date_desc', 'date_asc', 'captured_desc', 'todo_first'],
+  })
+  const baseline = firstBody.docs.find((doc) => doc.id === machinery)
+  const imported = firstBody.docs.find((doc) => doc.id === historical)
+  assert.equal(baseline.event, '建档')
+  assert.equal(baseline.date, '2026-03')
+  assert.equal(baseline.sortDate, '2026-03-00')
+  assert.equal(baseline.datePrecision, 'month')
+  assert.equal(imported.event, '新增')
+  assert.equal(imported.sortDate, '1996-06-12')
+  assert.equal(imported.datePrecision, 'day')
+  assert.ok(firstBody.docs.indexOf(baseline) < firstBody.docs.indexOf(imported))
+  const undated = firstBody.docs.find((doc) => doc.ref === 'test')
+  assert.equal(undated.sortDate, '')
+  assert.equal(undated.datePrecision, 'none')
   assert.deepEqual(firstBody.equipmentDomains, [
     { id: 'tractor', label: '拖拉机' },
     { id: 'harvester', label: '收获机' },

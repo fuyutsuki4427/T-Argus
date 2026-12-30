@@ -1044,6 +1044,39 @@ textarea {
   width: 50%;
   font-size: 13px;
 }
+.sort-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+}
+.sort-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.sort-row select {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+}
+.sort-flip {
+  flex-shrink: 0;
+  min-width: 34px;
+  padding: 6px 9px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--teal);
+  background: #f2faf8;
+  border-color: #c5dfda;
+}
+.sort-flip:hover:not(:disabled) {
+  background: #e1f4f0;
+  border-color: #98cbc1;
+}
 #list,
 article {
   overflow: auto;
@@ -1917,6 +1950,14 @@ summary {
   }
   .pair select {
     width: 100%;
+    font-size: 15px;
+  }
+  .sort-row select {
+    font-size: 15px;
+  }
+  .sort-flip {
+    min-width: 42px;
+    min-height: 42px;
     font-size: 15px;
   }
   .row time {
