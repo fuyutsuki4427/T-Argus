@@ -1446,8 +1446,9 @@ function other(force = false) {
           .join('')
       : '<p>暂无单源采集记录</p>'
     const tr = state.translation || {}
+    const aiQuotaText = ai.limit == null ? `${ai.calls} 次请求（不限）` : `${ai.calls} / ${ai.limit} 次请求`
     $('#other').innerHTML =
-      `<h3>今日 AI 用量 · UTC</h3><p>深度分析 ${ai.calls} / ${ai.limit} 次请求（已回报 ${fmtNum(ai.tokens)} Token，${ai.missing} 次无用量数据）；标题翻译今日 ${ai.translateCalls || 0} 次（${fmtNum(ai.translateTokens || 0)} Token），累计已译 ${fmtNum(tr.translated || 0)} / ${fmtNum(tr.total || 0)} 条。Webhook ${state.webhook ? '已配置' : '未配置'}。</p>
+      `<h3>今日 AI 用量 · UTC</h3><p>深度分析 ${aiQuotaText}（已回报 ${fmtNum(ai.tokens)} Token，${ai.missing} 次无用量数据）；标题翻译今日 ${ai.translateCalls || 0} 次（${fmtNum(ai.translateTokens || 0)} Token），累计已译 ${fmtNum(tr.translated || 0)} / ${fmtNum(tr.total || 0)} 条。Webhook ${state.webhook ? '已配置' : '未配置'}。</p>
     <h3>最近巡检轮次</h3>${patrolHistoryHtml}
     <h3>后台任务</h3>${jobsHtml}
     <h3>最近 100 次单源采集</h3>${runsHtml}`
@@ -1458,9 +1459,11 @@ function settingsUsageHtml() {
   const cfg = state.settings || {}
   const tr = state.translation || {}
   const calls = Number(ai.calls || 0)
-  const limit = Number(ai.limit ?? cfg.callsPerDay ?? 0)
-  const pct = limit > 0 ? Math.min(100, Math.round((calls / limit) * 100)) : calls > 0 ? 100 : 0
-  const barCls = limit === 0 || pct >= 100 ? 'full-bar' : pct >= 80 ? 'warn-bar' : ''
+  const rawLimit = ai.limit !== undefined ? ai.limit : cfg.callsPerDay
+  const unlimited = rawLimit === null || rawLimit === undefined
+  const limit = unlimited ? null : Number(rawLimit)
+  const pct = !unlimited && limit > 0 ? Math.min(100, Math.round((calls / limit) * 100)) : !unlimited && calls > 0 ? 100 : 0
+  const barCls = !unlimited && (limit === 0 || pct >= 100) ? 'full-bar' : !unlimited && pct >= 80 ? 'warn-bar' : ''
   const trTotal = Number(tr.total || 0)
   const trDone = Number(tr.translated || 0)
   const trPending = Number(tr.pending || 0)
@@ -1487,8 +1490,12 @@ function settingsUsageHtml() {
     <div class="row mb-10"><h3>运行状态与今日额度 · UTC</h3>${statusBadge}</div>
     <p class="mt-0">${esc(modeLabel)} · ${ai.model ? '当前模型 <code>' + esc(ai.model) + '</code>' : '尚未启用模型'} · ${cfg.autoAnalyze === false ? '仅手动分析' : '新法规自动入队'}</p>
     <p class="mt-0">${cfg.customized ? '配置来源：网页自定义（更新于 ' + date(cfg.updated) + '）' : '配置来源：环境变量默认'}</p>
-    <div class="row"><b>今日已用 ${calls} / ${limit} 次</b><span>${limit === 0 ? '已暂停调用' : pct + '%'}</span></div>
-    <progress class="quota-meter ${barCls}" max="100" value="${pct}" aria-label="今日 AI 调用额度 ${pct}%"></progress>
+    ${
+      unlimited
+        ? `<div class="row mb-10"><b>今日已用 ${calls} 次</b>${badge('无限制', 'ok')}</div>`
+        : `<div class="row"><b>今日已用 ${calls} / ${limit} 次</b><span>${limit === 0 ? '已暂停调用' : pct + '%'}</span></div>
+    <progress class="quota-meter ${barCls}" max="100" value="${pct}" aria-label="今日 AI 调用额度 ${pct}%"></progress>`
+    }
     <div class="stat-grid">
       <div class="stat-box"><span>今日总 Token</span><strong>${fmtNum(ai.tokens)}</strong></div>
       <div class="stat-box"><span>输入 Token</span><strong>${fmtNum(ai.inputTokens)}</strong></div>
@@ -1558,7 +1565,7 @@ function readSettingsDraft() {
         : $('#cfg-model')?.value?.trim() ?? cfg.model ?? '',
     reasoning: $('#cfg-reasoning')?.value ?? cfg.reasoning ?? '',
     maxTokens: rawMax === '' ? null : Number(rawMax),
-    callsPerDay: rawCalls === '' ? 0 : Number(rawCalls),
+    callsPerDay: rawCalls === '' ? null : Number(rawCalls),
     autoAnalyze: !!$('#cfg-auto-analyze')?.checked,
     autoTranslateTitles: !!$('#cfg-auto-translate')?.checked,
   }
@@ -1681,11 +1688,11 @@ function renderSettings(force = false) {
       <div class="field-row">
         <div class="field">
           <label for="cfg-max-tokens">最大输出 Tokens</label>
-          <input id="cfg-max-tokens" type="number" min="256" max="8192" step="64" placeholder="留空自动（有附件 4096）" value="${cfg.maxTokens ?? ''}" />
+          <input id="cfg-max-tokens" type="number" min="256" max="32768" step="1" placeholder="留空自动（4096 / 有附件 8192）" value="${cfg.maxTokens ?? ''}" />
         </div>
         <div class="field">
           <label for="cfg-calls-per-day">每日请求上限（UTC）</label>
-          <input id="cfg-calls-per-day" type="number" min="0" max="500" step="1" value="${cfg.callsPerDay ?? 20}" />
+          <input id="cfg-calls-per-day" type="number" min="0" max="10000" step="1" placeholder="留空无限制（0 为暂停）" value="${cfg.callsPerDay ?? ''}" />
         </div>
       </div>
       <label class="switch-row">
@@ -1890,8 +1897,9 @@ async function refresh() {
     : tr.pending > 0 && ai.model
       ? ' · 待译标题 ' + fmtNum(tr.pending)
       : ''
+  const limitLabel = ai.limit == null ? '不限' : ai.limit
   $('#model').textContent = ai.model
-    ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + ai.limit + trNote
+    ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + limitLabel + trNote
     : 'AI 未配置'
   renderSummary()
   if (desk()) {
@@ -2309,7 +2317,7 @@ document.addEventListener('click', async (e) => {
     renderSettings(true)
     if ($('#cfg-reasoning')) $('#cfg-reasoning').value = draft.reasoning
     if ($('#cfg-max-tokens')) $('#cfg-max-tokens').value = draft.maxTokens ?? ''
-    if ($('#cfg-calls-per-day')) $('#cfg-calls-per-day').value = draft.callsPerDay
+    if ($('#cfg-calls-per-day')) $('#cfg-calls-per-day').value = draft.callsPerDay ?? ''
     if ($('#cfg-auto-analyze')) $('#cfg-auto-analyze').checked = draft.autoAnalyze
     if ($('#cfg-auto-translate')) $('#cfg-auto-translate').checked = draft.autoTranslateTitles
     if (a.cfgMode === 'direct' && prevMode === 'direct') {

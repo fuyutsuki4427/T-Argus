@@ -39,7 +39,7 @@ export function buildModelDef(cfg, maxTokens) {
     reasoning: !!cfg.reasoning,
     ...(cfg.reasoning ? { thinkingLevelMap: { off: 'none', xhigh: 'xhigh' } } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 32768,
+    contextWindow: 128000,
     maxTokens,
     compat:
       cfg.api === 'openai-responses'
@@ -191,7 +191,7 @@ export async function testAiConnection(store, draft = {}) {
   } else if (!cfg.apiKey) {
     throw Error('请先填写或保存 API Key')
   }
-  const maxTokens = Math.min(cfg.maxTokens || 512, 1024)
+  const maxTokens = Math.min(cfg.maxTokens || 1024, 2048)
   const model = buildModelDef(cfg, maxTokens)
   const sampleLine = 'T-Argus connectivity probe'
   let reads = 0
@@ -295,8 +295,8 @@ export async function analyze(store, doc) {
   if (!id) throw Error('未配置模型')
   const api = cfg.api
   const reasoning = cfg.reasoning
-  const defaultTokens = doc.files?.length ? 4096 : 1200
-  const maxTokens = Math.max(256, Math.min(8192, cfg.maxTokens ?? defaultTokens))
+  const defaultTokens = doc.files?.length ? 8192 : 4096
+  const maxTokens = Math.max(256, Math.min(32768, cfg.maxTokens ?? defaultTokens))
   const model = buildModelDef({ ...cfg, model: id }, maxTokens)
   const docs = { current: doc.body.split('\n'), previous: doc.prior?.body.split('\n') || [] }
   const leads = {}
@@ -381,7 +381,7 @@ export async function analyze(store, doc) {
       if (++requests > maxRequests) throw Error('达到单份分析请求上限')
       if (JSON.stringify(ctx).length > (doc.intel ? 26000 : 54000)) throw Error('达到单份分析上下文上限')
       const { calls, limit } = stats(store)
-      if (calls >= limit) throw Error('今日调用额度已用完')
+      if (limit !== null && calls >= limit) throw Error('今日调用额度已用完')
       const transport = modelTransport(store, cfg)
       receipt = store.exec("INSERT INTO usage(created,vid,kind) VALUES (?,?,'analysis')", now(), doc.id).lastInsertRowid
       const streamFn = api === 'openai-responses' ? streamResponses : streamCompletions
@@ -485,7 +485,7 @@ export async function analyze(store, doc) {
     } catch (e) {
       const repairable = /^(引用|缺少|模型未返回 JSON|模型报告结构)/.test(e.message)
       const { calls, limit } = stats(store)
-      if (!repairable || requests >= maxRequests || calls >= limit) throw e
+      if (!repairable || requests >= maxRequests || (limit !== null && calls >= limit)) throw e
       await agent.prompt(
         '上一次输出未通过校验：' +
           e.message +

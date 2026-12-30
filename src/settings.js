@@ -121,6 +121,15 @@ function parseIntOpt(raw, min, max, fallback) {
   return Number.isSafeInteger(n) && n >= min && n <= max ? n : fallback
 }
 
+function parseCallsPerDayOpt(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : raw
+  if (text === '' || text === 'unlimited' || text === 'none') return null
+  if (typeof text !== 'number' && typeof text !== 'string') return fallback
+  const n = Number(text)
+  return Number.isSafeInteger(n) && n >= 0 && n <= 10000 ? n : fallback
+}
+
 function readRow(store) {
   if (!store?.one) return null
   try {
@@ -139,8 +148,8 @@ export function loadAiConfig(store) {
   const envBaseUrl = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').trim().replace(/\/+$/, '')
   const envModel = (process.env.AI_MODEL || '').trim()
   const envReasoning = normalizeReasoning(process.env.AI_REASONING, false)
-  const envMaxTokens = parseIntOpt(process.env.AI_MAX_TOKENS?.trim(), 256, 8192, null)
-  const envCallsPerDay = parseIntOpt(process.env.AI_CALLS_PER_DAY?.trim(), 0, 500, 20)
+  const envMaxTokens = parseIntOpt(process.env.AI_MAX_TOKENS?.trim(), 256, 32768, null)
+  const envCallsPerDay = parseCallsPerDayOpt(process.env.AI_CALLS_PER_DAY, null)
   const envAutoAnalyze = process.env.AI_AUTO_ANALYZE !== '0'
   const envAutoTranslate = process.env.AI_AUTO_TRANSLATE !== '0'
   const envApiKey = process.env.AI_API_KEY || ''
@@ -158,10 +167,12 @@ export function loadAiConfig(store) {
     Object.hasOwn(d, 'maxTokens')
       ? d.maxTokens === null
         ? null
-        : parseIntOpt(d.maxTokens, 256, 8192, envMaxTokens)
+        : parseIntOpt(d.maxTokens, 256, 32768, envMaxTokens)
       : envMaxTokens
   const callsPerDay = Object.hasOwn(d, 'callsPerDay')
-    ? parseIntOpt(d.callsPerDay, 0, 500, envCallsPerDay)
+    ? d.callsPerDay === null
+      ? null
+      : parseCallsPerDayOpt(d.callsPerDay, envCallsPerDay)
     : envCallsPerDay
   const autoAnalyze = typeof d.autoAnalyze === 'boolean' ? d.autoAnalyze : envAutoAnalyze
   const autoTranslateTitles = typeof d.autoTranslateTitles === 'boolean' ? d.autoTranslateTitles : envAutoTranslate
@@ -265,22 +276,28 @@ export function resolveDraftConfig(store, draft = {}) {
 
   let maxTokens = base.maxTokens
   if (Object.hasOwn(draft, 'maxTokens')) {
-    if (draft.maxTokens === null || draft.maxTokens === '') {
+    const raw = typeof draft.maxTokens === 'string' ? draft.maxTokens.trim() : draft.maxTokens
+    if (raw === null || raw === '') {
       maxTokens = null
     } else {
-      const n = Number(draft.maxTokens)
-      if (!Number.isSafeInteger(n) || n < 256 || n > 8192)
-        throw Error('最大输出 Tokens 需为 256–8192 的整数')
+      const n = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN
+      if (!Number.isSafeInteger(n) || n < 256 || n > 32768)
+        throw Error('最大输出 Tokens 需为 256–32768 的整数')
       maxTokens = n
     }
   }
 
   let callsPerDay = base.callsPerDay
   if (Object.hasOwn(draft, 'callsPerDay')) {
-    const n = Number(draft.callsPerDay)
-    if (!Number.isSafeInteger(n) || n < 0 || n > 500)
-      throw Error('每日请求上限需为 0–500 的整数')
-    callsPerDay = n
+    const raw = typeof draft.callsPerDay === 'string' ? draft.callsPerDay.trim().toLowerCase() : draft.callsPerDay
+    if (raw === null || raw === '' || raw === 'unlimited' || raw === 'none') {
+      callsPerDay = null
+    } else {
+      const n = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN
+      if (!Number.isSafeInteger(n) || n < 0 || n > 10000)
+        throw Error('每日请求上限需为 0–10000 的整数，或留空表示无限制')
+      callsPerDay = n
+    }
   }
 
   const autoAnalyze = Object.hasOwn(draft, 'autoAnalyze') ? Boolean(draft.autoAnalyze) : base.autoAnalyze

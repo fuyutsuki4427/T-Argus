@@ -410,6 +410,8 @@ test('HTTP /api/settings 完整闭环：鉴权、CSRF、保存/拉取/测试/重
       AI_RELAY_DIR: '',
       AI_API_KEY: '',
       AI_MODEL: '',
+      AI_CALLS_PER_DAY: '',
+      AI_MAX_TOKENS: '',
       PUBLIC_SOURCES_ONLY: '',
     },
   })
@@ -503,5 +505,181 @@ test('HTTP /api/settings 完整闭环：鉴权、CSRF、保存/拉取/测试/重
     body: '{}',
   })
   assert.equal(resetRes.status, 200)
-  assert.equal((await resetRes.json()).settings.customized, false)
+  const resetBody = await resetRes.json()
+  assert.equal(resetBody.settings.customized, false)
+  assert.equal(resetBody.settings.callsPerDay, null)
+  assert.equal(resetBody.ai.limit, null)
+})
+
+test('每日请求上限默认无限制、支持覆盖环境变量与保留 0 暂停语义，且 Token 上限提升至 4096/8192/32768', async (t) => {
+  withEnv(t, {
+    AI_RELAY_DIR: undefined,
+    AI_CALLS_PER_DAY: undefined,
+    AI_MAX_TOKENS: undefined,
+    AI_AUTO_ANALYZE: undefined,
+    WEBHOOK_URL: undefined,
+    AI_API_KEY: 'sk-unlimited-test',
+    AI_MODEL: 'mock-model',
+    PUBLIC_SOURCES_ONLY: undefined,
+  })
+  const { store } = makeStore(t)
+
+  // Default callsPerDay is null (unlimited)
+  assert.equal(loadAiConfig(store).callsPerDay, null)
+  assert.equal(stats(store).limit, null)
+
+  // Env "unlimited" resolves to null
+  process.env.AI_CALLS_PER_DAY = 'unlimited'
+  assert.equal(loadAiConfig(store).callsPerDay, null)
+
+  // Env finite limit can be overridden to unlimited via saved null or ''
+  process.env.AI_CALLS_PER_DAY = '10'
+  assert.equal(loadAiConfig(store).callsPerDay, 10)
+  saveAiSettings(store, { callsPerDay: '' })
+  assert.equal(loadAiConfig(store).callsPerDay, null)
+  assert.equal(stats(store).limit, null)
+
+  // 0 explicitly pauses analysis
+  saveAiSettings(store, { callsPerDay: 0 })
+  assert.equal(loadAiConfig(store).callsPerDay, 0)
+  assert.equal(stats(store).limit, 0)
+
+  // Validation boundaries for callsPerDay and maxTokens
+  assert.throws(() => saveAiSettings(store, { callsPerDay: -1 }), /0–10000/)
+  assert.throws(() => saveAiSettings(store, { callsPerDay: 10001 }), /0–10000/)
+  assert.throws(() => saveAiSettings(store, { callsPerDay: true }), /0–10000/)
+  assert.throws(() => saveAiSettings(store, { maxTokens: 255 }), /256–32768/)
+  assert.throws(() => saveAiSettings(store, { maxTokens: 32769 }), /256–32768/)
+  saveAiSettings(store, { callsPerDay: null, maxTokens: 32768 })
+  assert.equal(loadAiConfig(store).maxTokens, 32768)
+  saveAiSettings(store, { callsPerDay: null, maxTokens: null })
+  assert.equal(loadAiConfig(store).maxTokens, null)
+
+  // Live analyze under unlimited quota verifies default maxTokens: 4096 (no files) & 8192 (with files)
+  const seenMaxTokens = []
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const c of req) raw += c
+    const body = JSON.parse(raw)
+    seenMaxTokens.push(body.max_output_tokens)
+    const ev = (type, payload) => 'event: ' + type + '\ndata: ' + JSON.stringify({ type, ...payload }) + '\n\n'
+    const hasRead = body.input.some((m) => m.type === 'function_call_output')
+    const hasFile = JSON.stringify(body.input).includes('file1')
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (!hasRead) {
+      const items = [
+        {
+          id: 'fc_1',
+          type: 'function_call',
+          call_id: 'call_1',
+          name: 'read',
+          arguments: JSON.stringify({ version: 'current', start: 1, keyword: '' }),
+        },
+      ]
+      if (hasFile) {
+        items.push({
+          id: 'fc_2',
+          type: 'function_call',
+          call_id: 'call_2',
+          name: 'read',
+          arguments: JSON.stringify({ version: 'file1', start: 1, keyword: '' }),
+        })
+      }
+      let out = ev('response.created', { response: { id: 'r1', status: 'in_progress' } })
+      for (const it of items) {
+        out +=
+          ev('response.output_item.added', { output_index: 0, item: { ...it, arguments: '' } }) +
+          ev('response.function_call_arguments.delta', { output_index: 0, delta: it.arguments }) +
+          ev('response.output_item.done', { output_index: 0, item: it })
+      }
+      out += ev('response.completed', {
+        response: { id: 'r1', status: 'completed', output: items, usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } },
+      })
+      res.end(out)
+    } else {
+      const report = {
+        summary: '摘要',
+        applicability: '农林拖拉机',
+        requirements: '制动与排放要求',
+        impact: '需复核参数',
+        action: '安排台架验证',
+        timing: '跟踪正式生效',
+        uncertainty: '暂无',
+        evidence: hasFile
+          ? [
+              { version: 'current', line: 1, quote: 'Tractor regulation sample body' },
+              { version: 'file1', line: 1, quote: 'Official attachment technical table' },
+            ]
+          : [{ version: 'current', line: 1, quote: 'Tractor regulation sample body' }],
+      }
+      const text = JSON.stringify(report)
+      const item = { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [] }
+      res.end(
+        ev('response.created', { response: { id: 'r2', status: 'in_progress' } }) +
+          ev('response.output_item.added', { output_index: 0, item }) +
+          ev('response.output_text.delta', { output_index: 0, delta: text }) +
+          ev('response.output_item.done', { output_index: 0, item: { ...item, content: [{ type: 'output_text', text }] } }) +
+          ev('response.completed', {
+            response: {
+              id: 'r2',
+              status: 'completed',
+              output: [{ ...item, content: [{ type: 'output_text', text }] }],
+              usage: { input_tokens: 30, output_tokens: 25, total_tokens: 55 },
+            },
+          }),
+      )
+    }
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => server.close())
+
+  const { analyze } = await import('../src/agent.js')
+  saveAiSettings(store, {
+    mode: 'direct',
+    api: 'openai-responses',
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+    apiKey: 'sk-unlimited-test',
+    model: 'mock-model',
+    maxTokens: null,
+    callsPerDay: null,
+  })
+
+  const vid1 = store.save('EU', sampleDoc('Tractor regulation sample body'), true)
+  await analyze(store, store.detail(vid1))
+  assert.equal(seenMaxTokens[0], 4096)
+
+  const vid2 = store.save('WTO', { ...sampleDoc('Tractor regulation sample body'), key: 'wto-att-1', ref: 'G/TBT/N/TEST/1' }, true)
+  store.exec(
+    "INSERT INTO tracking(vid,dates,plan,status) VALUES (?,?,?,?)",
+    vid2,
+    '[]',
+    '[]',
+    '已归档',
+  )
+  store.exec(
+    "INSERT INTO evidence(vid,url,name,role,origin,file,ext,captured,sha,body,prev) VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+    vid2,
+    'https://eping.wto.org/files/annex.pdf',
+    'annex.pdf',
+    '附件',
+    'WTO',
+    'annex.pdf',
+    'pdf',
+    new Date().toISOString(),
+    'sha-att-1',
+    'Official attachment technical table',
+  )
+  const beforeLen = seenMaxTokens.length
+  await analyze(store, store.detail(vid2))
+  assert.equal(seenMaxTokens[beforeLen], 8192)
+  assert.ok(stats(store).calls >= 4)
+
+  // Verify runner.work() picks up and completes an AI job when limit is null (unlimited)
+  const { createRunner } = await import('../src/runner.js')
+  const vid3 = store.save('EU', { ...sampleDoc('Tractor regulation sample body'), key: 'eu-runner-1', ref: 'EU-RUN-1' })
+  assert.equal(store.all("SELECT * FROM job WHERE kind='AI' AND vid=?", vid3).length, 1)
+  const runner = createRunner(store)
+  await runner.work()
+  assert.equal(store.one("SELECT status FROM job WHERE kind='AI' AND vid=?", vid3).status, '完成')
+  assert.ok(store.one('SELECT vid FROM analysis WHERE vid=?', vid3))
 })

@@ -230,7 +230,7 @@ async function handle(req, res) {
         return send(400, e.message || '参数无效')
       }
       const ai = stats(store)
-      if (ai.model && ai.calls < ai.limit && ai.relayOnline !== false) background(runner.work())
+      if (ai.model && (ai.limit === null || ai.calls < ai.limit) && ai.relayOnline !== false) background(runner.work())
       if (loadAiConfig(store).autoTranslateTitles && ai.model && ai.relayOnline !== false)
         background(runner.translateTitles({ force: false, drain: true }))
       return send(200, { ok: true, settings: publicAiSettings(store, relayHeartbeat()), ai })
@@ -238,7 +238,7 @@ async function handle(req, res) {
     if (url === '/api/settings/reset') {
       resetAiSettings(store)
       const ai = stats(store)
-      if (ai.model && ai.calls < ai.limit && ai.relayOnline !== false) background(runner.work())
+      if (ai.model && (ai.limit === null || ai.calls < ai.limit) && ai.relayOnline !== false) background(runner.work())
       if (loadAiConfig(store).autoTranslateTitles && ai.model && ai.relayOnline !== false)
         background(runner.translateTitles({ force: false, drain: true }))
       return send(200, { ok: true, settings: publicAiSettings(store, relayHeartbeat()), ai })
