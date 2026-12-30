@@ -296,6 +296,7 @@ test('translation reuses the configured Magpie model and lease transport', async
     assert.equal(model.id, 'magpie-title-mock')
     assert.equal(model.api, 'openai-responses')
     assert.equal(model.baseUrl, 'http://127.0.0.1/v1')
+    assert.deepEqual(context.messages[0].toolsAdded?.map((t) => t.name), ['read'])
     assert.equal(options.apiKey, token)
     assert.equal(typeof options.fetch, 'function')
     return { result: async () => ({ stopReason: 'stop', content: [{ type: 'text', text: '{"1":"农用拖拉机安全"}' }] }) }
