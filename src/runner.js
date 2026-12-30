@@ -7,10 +7,89 @@ import { now } from './store.js'
 import { relayOnline } from './relay.js'
 
 const minute = 60000
-export function createRunner(store, get = download) {
+const MAX_STORED_FINDINGS = 60
+const MAX_MEMORY_FINDINGS = 200
+
+function parseTs(ts) {
+  if (!ts) return NaN
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(ts) ? ts.replace(' ', 'T') + 'Z' : ts
+  return Date.parse(normalized)
+}
+
+function durationBetween(started, ended) {
+  const s = parseTs(started)
+  const e = parseTs(ended)
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return null
+  return Math.max(0, e - s)
+}
+
+function sortFindings(items) {
+  return [...items].sort((a, b) => {
+    const aBase = a.event === '建档' ? 1 : 0
+    const bBase = b.event === '建档' ? 1 : 0
+    if (aBase !== bBase) return aBase - bBase
+    const aScore = typeof a.score === 'number' ? a.score : -1
+    const bScore = typeof b.score === 'number' ? b.score : -1
+    if (aScore !== bScore) return bScore - aScore
+    return (b.id || 0) - (a.id || 0)
+  })
+}
+
+function formatPatrolRow(row, includeDetails = true) {
+  if (!row) return null
+  let parsed = {}
+  if (includeDetails) {
+    try {
+      parsed = JSON.parse(row.summary || '{}') || {}
+    } catch {
+      parsed = {}
+    }
+  }
+  const total = Number(row.total || 0)
+  const completed = Number(row.completed || 0)
+  const added = Number(row.added || 0)
+  const changed = Number(row.changed || 0)
+  const enriched = Number(row.enriched || 0)
+  const baseline = Number(row.baseline || 0)
+  return {
+    id: row.id,
+    trigger: row.trigger,
+    target: row.target,
+    status: row.status,
+    startedAt: row.started,
+    endedAt: row.ended,
+    durationMs: row.ended ? durationBetween(row.started, row.ended) : null,
+    total,
+    completed,
+    percent: row.ended ? 100 : total > 0 ? Math.round((completed / total) * 100) : 100,
+    totals: {
+      added,
+      changed,
+      enriched,
+      baseline,
+      totalSaved: added + changed + enriched + baseline,
+      succeeded: Number(row.succeeded || 0),
+      failed: Number(row.failed || 0),
+      skipped: Number(row.skipped || 0),
+    },
+    ...(includeDetails
+      ? {
+          sources: Array.isArray(parsed.sources) ? parsed.sources : [],
+          findings: Array.isArray(parsed.findings) ? parsed.findings : [],
+        }
+      : {}),
+  }
+}
+
+export function createRunner(store, get = download, sourceMap = sources) {
   const { one, all, exec } = store
   let busy = '',
-    working = false
+    working = false,
+    version = 0,
+    activePatrol = null
+  const bump = () => {
+    version++
+  }
   const interval = Number(process.env.INTERVAL_HOURS || 24)
   if (!Number.isFinite(interval) || interval < 1 || interval > 720)
     throw Error('INTERVAL_HOURS 应在 1–720 之间')
@@ -67,19 +146,23 @@ export function createRunner(store, get = download) {
     collecting.set(task.vid, promise)
     return promise
   }
-  async function scan(source) {
+  async function scan(source, hooks = {}) {
     const feed = one('SELECT * FROM feed WHERE source=?', source)
     const run = exec('INSERT INTO run(source,started) VALUES (?,?)', source, now()).lastInsertRowid
     exec("UPDATE feed SET status='采集中' WHERE source=?", source)
     let n = 0,
       error = ''
     try {
-      const result = await sources[source].scan({
+      const result = await sourceMap[source].scan({
         plan: (mode) => plan(store, mode),
         baseline: !feed.success,
         latest: (key) => store.latest(source, key),
         save: (d) => {
-          if (store.save(source, d, !feed.success)) n++
+          const id = store.save(source, d, !feed.success)
+          if (id) {
+            n++
+            hooks.onSaved?.(id)
+          }
         },
       })
       if (result?.skipped) {
@@ -92,7 +175,7 @@ export function createRunner(store, get = download) {
           source,
         )
         exec('UPDATE run SET ended=?,error=? WHERE id=?', now(), result.skipped, run)
-        return
+        return { status: 'skipped', n, error: result.skipped }
       }
     } catch (e) {
       error = e.message.slice(0, 300)
@@ -109,21 +192,272 @@ export function createRunner(store, get = download) {
       source,
     )
     console.log(now(), source, n, error || 'OK')
+    return { status: error ? 'error' : 'done', n, error }
   }
-  async function tick(source) {
+  function persistPatrol(p, ended = null, status = 'running') {
+    const summary = JSON.stringify({
+      sources: p.sources,
+      findings: sortFindings(p.findings).slice(0, MAX_STORED_FINDINGS),
+    })
+    exec(
+      `UPDATE patrol SET ended=?,status=?,completed=?,added=?,changed=?,enriched=?,baseline=?,
+      succeeded=?,failed=?,skipped=?,summary=? WHERE id=?`,
+      ended,
+      status,
+      p.completed,
+      p.totals.added,
+      p.totals.changed,
+      p.totals.enriched,
+      p.totals.baseline,
+      p.totals.succeeded,
+      p.totals.failed,
+      p.totals.skipped,
+      summary,
+      p.id,
+    )
+  }
+  function recordFinding(p, entry, id) {
+    const item = one(
+      `SELECT v.id,v.source,v.ref,v.title,v.kind,v.date,v.captured,v.event,
+      i.cluster,i.score,i.category
+      FROM version v LEFT JOIN intel i ON i.vid=v.id WHERE v.id=?`,
+      id,
+    )
+    if (!item) return
+    const field =
+      item.event === '新增'
+        ? 'added'
+        : item.event === '变更'
+          ? 'changed'
+          : item.event === '补全原文'
+            ? 'enriched'
+            : 'baseline'
+    entry.n++
+    entry[field]++
+    p.totals[field]++
+    p.totals.totalSaved++
+    if (p.findings.length < MAX_MEMORY_FINDINGS) {
+      p.findings.push(item)
+    } else if (item.event !== '建档') {
+      const idx = p.findings.findIndex((f) => f.event === '建档')
+      if (idx >= 0) p.findings[idx] = item
+    }
+    p.updatedAt = now()
+    persistPatrol(p, null, 'running')
+    bump()
+  }
+  async function tick(source, trigger) {
     if (busy) return false
+    const mode = trigger || (source ? (source === 'all' ? 'manual' : 'single') : 'scheduled')
+    const target = source || 'all'
     const list = all('SELECT source,due FROM feed WHERE enabled=1')
-      .filter((r) => Object.hasOwn(sources, r.source))
+      .filter((r) => Object.hasOwn(sourceMap, r.source))
       .filter((r) => (source ? source === 'all' || source === r.source : r.due <= Date.now()))
-    for (const row of list) {
-      busy = row.source
+    if (!list.length) return true
+    const startedAt = now()
+    const patrolSources = list.map((r) => ({
+      source: r.source,
+      name: sourceMap[r.source]?.name || r.source,
+      intel: !!sourceMap[r.source]?.intel,
+      status: 'pending',
+      startedAt: null,
+      endedAt: null,
+      durationMs: null,
+      n: 0,
+      added: 0,
+      changed: 0,
+      enriched: 0,
+      baseline: 0,
+      error: '',
+    }))
+    const patrolId = Number(
+      exec(
+        'INSERT INTO patrol(trigger,target,started,status,total,completed,summary) VALUES (?,?,?,?,?,?,?)',
+        mode,
+        target,
+        startedAt,
+        'running',
+        list.length,
+        0,
+        JSON.stringify({ sources: patrolSources, findings: [] }),
+      ).lastInsertRowid,
+    )
+    activePatrol = {
+      id: patrolId,
+      trigger: mode,
+      target,
+      status: 'running',
+      startedAt,
+      updatedAt: startedAt,
+      total: list.length,
+      completed: 0,
+      currentSource: '',
+      currentSourceName: '',
+      currentIndex: 0,
+      totals: {
+        added: 0,
+        changed: 0,
+        enriched: 0,
+        baseline: 0,
+        totalSaved: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+      },
+      sources: patrolSources,
+      findings: [],
+    }
+    bump()
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const row = list[i]
+        const entry = activePatrol.sources[i]
+        busy = row.source
+        activePatrol.currentSource = row.source
+        activePatrol.currentSourceName = entry.name
+        activePatrol.currentIndex = i + 1
+        activePatrol.updatedAt = now()
+        const enabled = one('SELECT enabled FROM feed WHERE source=?', row.source)?.enabled
+        if (!enabled) {
+          entry.status = 'skipped'
+          entry.error = '巡检期间已暂停'
+          entry.endedAt = now()
+          entry.durationMs = 0
+          activePatrol.totals.skipped++
+          activePatrol.completed++
+          persistPatrol(activePatrol, null, 'running')
+          bump()
+          continue
+        }
+        entry.status = 'running'
+        entry.startedAt = now()
+        bump()
+        const outcome = await scan(row.source, {
+          onSaved: (id) => recordFinding(activePatrol, entry, id),
+        })
+        entry.endedAt = now()
+        entry.durationMs = durationBetween(entry.startedAt, entry.endedAt)
+        entry.status = outcome.status
+        entry.error = outcome.error || ''
+        if (outcome.status === 'done') activePatrol.totals.succeeded++
+        else if (outcome.status === 'skipped') activePatrol.totals.skipped++
+        else activePatrol.totals.failed++
+        activePatrol.completed++
+        activePatrol.updatedAt = entry.endedAt
+        persistPatrol(activePatrol, null, 'running')
+        bump()
+      }
+    } finally {
+      const endedAt = now()
+      const { failed, succeeded, skipped } = activePatrol.totals
+      const finalStatus =
+        failed === 0
+          ? succeeded === 0 && skipped > 0
+            ? 'skipped'
+            : 'done'
+          : succeeded > 0 || skipped > 0
+            ? 'partial'
+            : 'failed'
       try {
-        if (one('SELECT enabled FROM feed WHERE source=?', busy).enabled) await scan(busy)
+        persistPatrol(activePatrol, endedAt, finalStatus)
+      } catch (e) {
+        console.error('巡检结果持久化失败', e.message)
       } finally {
+        activePatrol = null
         busy = ''
+        bump()
       }
     }
     return true
+  }
+  function patrolStatus() {
+    const active = activePatrol
+      ? {
+          id: activePatrol.id,
+          trigger: activePatrol.trigger,
+          target: activePatrol.target,
+          status: 'running',
+          startedAt: activePatrol.startedAt,
+          updatedAt: activePatrol.updatedAt,
+          elapsedMs: Math.max(0, Date.now() - parseTs(activePatrol.startedAt)),
+          total: activePatrol.total,
+          completed: activePatrol.completed,
+          percent:
+            activePatrol.total > 0 ? Math.round((activePatrol.completed / activePatrol.total) * 100) : 100,
+          currentSource: activePatrol.currentSource,
+          currentSourceName: activePatrol.currentSourceName,
+          currentIndex: activePatrol.currentIndex,
+          totals: { ...activePatrol.totals },
+          sources: activePatrol.sources.map((s) => ({ ...s })),
+          findings: sortFindings(activePatrol.findings).slice(0, MAX_STORED_FINDINGS),
+        }
+      : null
+    const lastRow = one('SELECT * FROM patrol WHERE ended IS NOT NULL ORDER BY id DESC LIMIT 1')
+    const last = formatPatrolRow(lastRow, true)
+    const recent = all('SELECT * FROM patrol ORDER BY id DESC LIMIT 10').map((r) => formatPatrolRow(r, false))
+    const feeds = all('SELECT source,enabled,success,due,status FROM feed').filter((f) =>
+      Object.hasOwn(sourceMap, f.source),
+    )
+    const enabledFeeds = feeds.filter((f) => f.enabled)
+    const nowMs = Date.now()
+    const dueNowCount = enabledFeeds.filter((f) => Number(f.due || 0) <= nowMs).length
+    let nextRunAt = null
+    let nextSource = null
+    let nextSourceName = null
+    let nextSources = []
+    if (enabledFeeds.length) {
+      const sorted = [...enabledFeeds].sort((a, b) => Number(a.due || 0) - Number(b.due || 0))
+      nextRunAt = Number(sorted[0].due || 0)
+      nextSource = sorted[0].source
+      nextSourceName = sourceMap[nextSource]?.name || nextSource
+      nextSources = sorted
+        .filter((f) => Number(f.due || 0) <= nextRunAt + 60000)
+        .map((f) => ({ source: f.source, name: sourceMap[f.source]?.name || f.source }))
+    }
+    let lastStartedAt = last?.startedAt ?? null
+    let lastCompletedAt = last?.endedAt ?? null
+    let lastDurationMs = last?.durationMs ?? null
+    let lastStatus = last?.status ?? null
+    if (!lastCompletedAt) {
+      const lastRun = one(
+        'SELECT started,ended,error FROM run WHERE ended IS NOT NULL ORDER BY id DESC LIMIT 1',
+      )
+      if (lastRun?.ended) {
+        lastStartedAt = lastRun.started
+        lastCompletedAt = lastRun.ended
+        lastDurationMs = durationBetween(lastRun.started, lastRun.ended)
+        lastStatus = lastRun.error ? 'failed' : 'done'
+      } else {
+        const latestSuccess = feeds
+          .map((f) => f.success)
+          .filter(Boolean)
+          .sort()
+          .at(-1)
+        if (latestSuccess) {
+          lastCompletedAt = latestSuccess
+          lastStatus = 'done'
+        }
+      }
+    }
+    return {
+      active,
+      last,
+      recent,
+      schedule: {
+        intervalHours: interval,
+        enabledCount: enabledFeeds.length,
+        totalCount: feeds.length,
+        dueNowCount,
+        nextRunAt,
+        nextSource,
+        nextSourceName,
+        nextSources,
+        lastStartedAt,
+        lastCompletedAt,
+        lastDurationMs,
+        lastStatus,
+      },
+    }
   }
   async function work() {
     if (working) return
@@ -202,9 +536,13 @@ export function createRunner(store, get = download) {
     tick,
     work,
     track,
+    patrolStatus,
     interval,
     get busy() {
       return busy
+    },
+    get version() {
+      return version
     },
   }
 }

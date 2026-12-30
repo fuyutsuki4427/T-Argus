@@ -6,21 +6,116 @@ const esc = (v) =>
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;')
-const date = (s) => (s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '—')
+const parseTs = (s) => {
+  if (typeof s === 'number') return s
+  if (!s) return NaN
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? s.replace(' ', 'T') + 'Z' : s
+  return Date.parse(normalized)
+}
+const date = (s) => {
+  const t = parseTs(s)
+  return Number.isFinite(t) ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '—'
+}
+const shortDate = (s) => {
+  const t = parseTs(s)
+  if (!Number.isFinite(t)) return '—'
+  const d = new Date(t)
+  const now = new Date()
+  const hhmm = d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
+  if (d.toDateString() === now.toDateString()) return '今天 ' + hhmm
+  const tomorrow = new Date(now.getTime() + 86400000)
+  if (d.toDateString() === tomorrow.toDateString()) return '明天 ' + hhmm
+  return (
+    String(d.getMonth() + 1).padStart(2, '0') +
+    '-' +
+    String(d.getDate()).padStart(2, '0') +
+    ' ' +
+    hhmm
+  )
+}
+const fmtDuration = (ms) => {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const sec = Math.round(ms / 1000)
+  if (sec < 1) return '<1 秒'
+  if (sec < 60) return sec + ' 秒'
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  if (min < 60) return rem ? min + ' 分 ' + rem + ' 秒' : min + ' 分钟'
+  const hr = Math.floor(min / 60)
+  const remMin = min % 60
+  return remMin ? hr + ' 小时 ' + remMin + ' 分' : hr + ' 小时'
+}
+const relPast = (s) => {
+  const t = parseTs(s)
+  if (!Number.isFinite(t)) return '从未'
+  const diff = Math.max(0, Date.now() - t)
+  const min = Math.floor(diff / 60000)
+  if (min < 1) return '刚刚'
+  if (min < 60) return min + ' 分钟前'
+  const hr = Math.floor(min / 60)
+  const remMin = min % 60
+  if (hr < 24) return remMin ? hr + ' 小时 ' + remMin + ' 分前' : hr + ' 小时前'
+  const day = Math.floor(hr / 24)
+  return day + ' 天前'
+}
+const relFuture = (s) => {
+  const t = parseTs(s)
+  if (!Number.isFinite(t)) return '未排期'
+  const diff = t - Date.now()
+  if (diff <= 60000) return '即将开始'
+  const min = Math.ceil(diff / 60000)
+  if (min < 60) return min + ' 分钟后'
+  const hr = Math.floor(min / 60)
+  const remMin = min % 60
+  if (hr < 24) return remMin ? hr + ' 小时 ' + remMin + ' 分后' : hr + ' 小时后'
+  const day = Math.floor(hr / 24)
+  const remHr = hr % 24
+  return remHr ? day + ' 天 ' + remHr + ' 小时后' : day + ' 天后'
+}
+const isMobile = () => window.matchMedia('(max-width: 860px)').matches
+const DISMISSED_KEY = 'argus_dismissed_patrol_id'
+const getDismissedPatrolId = () => {
+  try {
+    return Number(localStorage.getItem(DISMISSED_KEY) || 0)
+  } catch {
+    return 0
+  }
+}
+const setDismissedPatrolId = (id) => {
+  try {
+    localStorage.setItem(DISMISSED_KEY, String(id || 0))
+  } catch {}
+}
 let page = 'docs',
   state,
   doc,
   attachment,
   selected,
   tab,
+  returnTab = null,
   toastTimer,
+  pollTimer,
+  clockTimer,
   request = 0,
   settingsDirty = false,
   settingsMode = '',
   fetchedModels = [],
   modelsNote = '',
   probeState = null,
-  settingsBusy = false
+  settingsBusy = false,
+  reviewDirty = false,
+  reviewDraft = null,
+  otherFingerprint = '',
+  mobileDetailOpen = false,
+  mobileListScroll = 0,
+  patrolFindingsOpen = null,
+  patrolShowAll = false,
+  wasPatrolActive = false,
+  lastPatrolNoticeId = 0
+const viewState = {
+  docs: { query: '', source: '', scope: '', selected: undefined, scroll: 0 },
+  intel: { query: '', source: '', scope: '', selected: undefined, scroll: 0 },
+}
 const fmtNum = (n) => Number(n || 0).toLocaleString('zh-CN')
 const titles = {
   '02013R0167': '农林车辆型式批准与市场监管',
@@ -40,11 +135,228 @@ const pending = (d) => d.event !== '建档' && !d.reviewed
 const badge = (v, c = '') => '<span class="badge ' + c + '">' + esc(v) + '</span>'
 const link = (url, label) =>
   '<a target="_blank" rel="noopener noreferrer" href="' + esc(url) + '">' + esc(label) + ' ↗</a>'
-function toast(msg) {
-  $('#toast').hidden = false
-  $('#toast').textContent = msg
+function toast(msg, kind = 'info') {
+  const el = $('#toast')
+  el.hidden = false
+  el.className = kind === 'error' ? 'toast-error' : kind === 'ok' ? 'toast-ok' : ''
+  el.textContent = msg
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => ($('#toast').hidden = true), 3800)
+  toastTimer = setTimeout(() => (el.hidden = true), 3800)
+}
+function patrolTriggerLabel(p) {
+  if (!p) return ''
+  if (p.trigger === 'scheduled') return '定时巡检'
+  if (p.trigger === 'single') return '单源采集 · ' + p.target
+  return '手动全量'
+}
+function patrolStatusBadge(status) {
+  if (status === 'running') return badge('巡检中', 'blue')
+  if (status === 'done') return badge('全部成功', 'ok')
+  if (status === 'skipped') return badge('已跳过', 'amber')
+  if (status === 'partial') return badge('部分异常', 'amber')
+  if (status === 'failed') return badge('巡检失败', 'red')
+  if (status === 'interrupted') return badge('上次中断', 'amber')
+  return badge('等待巡检')
+}
+function eventBadge(event) {
+  if (event === '新增') return badge('新增', 'ok')
+  if (event === '变更') return badge('变更', 'amber')
+  if (event === '补全原文') return badge('补全原文', 'blue')
+  return badge(event || '建档')
+}
+function summarizeTotals(t) {
+  if (!t) return '暂无数据'
+  const parts = []
+  if (t.added) parts.push('新增 ' + t.added)
+  if (t.changed) parts.push('变更 ' + t.changed)
+  if (t.enriched) parts.push('补全 ' + t.enriched)
+  if (t.baseline) parts.push('首次建档 ' + t.baseline)
+  return parts.length ? parts.join(' · ') : '暂无新增或变更'
+}
+function renderFindingsCards(findings, showAll, status = '') {
+  if (!findings?.length) {
+    const emptyMsg =
+      status === 'skipped'
+        ? '本次巡检的来源均已跳过（如配额已满或暂停），未执行实际抓取。'
+        : status === 'failed'
+          ? '本次巡检未能成功采集任何来源，请检查上方异常提示。'
+          : '本次巡检未发现新增法规、版本变更或新行业情报，一切平稳。'
+    return '<p class="patrol-empty">' + emptyMsg + '</p>'
+  }
+  const limit = showAll ? findings.length : 6
+  const slice = findings.slice(0, limit)
+  const cards = slice
+    .map((f) => {
+      const liveDoc = state?.docs?.find((d) => d.id === f.id)
+      const displayTitle = liveDoc ? name(liveDoc) : f.title
+      const scoreHtml = typeof f.score === 'number' ? badge(f.score + ' 分', f.score >= 65 ? 'ok' : '') : ''
+      return `<button type="button" class="finding-item" data-jump="${f.id}">
+        <div class="finding-item-top">${eventBadge(f.event)} ${badge(f.source, 'blue')} ${scoreHtml}<span>${esc(f.category || f.kind || '')}</span></div>
+        <div class="finding-item-title">${esc(displayTitle)}</div>
+        <div class="finding-item-foot"><code>${esc(f.ref)}</code><span>查看详情 →</span></div>
+      </button>`
+    })
+    .join('')
+  const more =
+    findings.length > 6
+      ? `<div class="patrol-more"><button type="button" class="patrol-toggle" data-patrol-more="1">${showAll ? '收起部分发现' : '展开全部 ' + findings.length + ' 条发现'}</button></div>`
+      : ''
+  return '<div class="finding-list">' + cards + '</div>' + more
+}
+function renderPatrolBar() {
+  const bar = $('#patrol-bar')
+  const health = $('#health')
+  if (!state || !bar) return
+  const patrol = state.patrol || {}
+  const active = patrol.active
+  const last = patrol.last
+  const sched = patrol.schedule || { intervalHours: state.interval }
+  const dotCls = active
+    ? 'is-running'
+    : sched.lastStatus === 'failed'
+      ? 'is-err'
+      : sched.lastStatus === 'partial' || sched.lastStatus === 'skipped' || sched.enabledCount === 0
+        ? 'is-warn'
+        : ''
+  if (health) {
+    if (active) {
+      health.innerHTML =
+        '<span class="health-dot is-running"></span><span>巡检中 ' +
+        active.completed +
+        '/' +
+        active.total +
+        ' · ' +
+        esc(active.currentSource || '') +
+        '</span>'
+    } else if (sched.enabledCount === 0) {
+      health.innerHTML = '<span class="health-dot is-warn"></span><span>信息源已全部暂停</span>'
+    } else if (sched.nextRunAt) {
+      health.innerHTML =
+        '<span class="health-dot ' +
+        dotCls +
+        '"></span><span>下次 ' +
+        esc(relFuture(sched.nextRunAt)) +
+        ' · 每 ' +
+        esc(sched.intervalHours) +
+        'h</span>'
+    } else {
+      health.innerHTML = '<span class="health-dot"></span><span>每 ' + esc(sched.intervalHours) + ' 小时巡检</span>'
+    }
+  }
+  bar.hidden = false
+  const hasErrors = !active && (last?.totals?.failed > 0 || sched.lastStatus === 'failed')
+  const hasFindings = !active && last && last.totals?.totalSaved > 0
+  bar.className = active ? 'is-running' : hasErrors ? 'has-errors' : hasFindings ? 'has-findings' : ''
+
+  const lastText = sched.lastCompletedAt
+    ? `${relPast(sched.lastCompletedAt)}（${shortDate(sched.lastCompletedAt)}${sched.lastDurationMs != null ? ' · 用时 ' + fmtDuration(sched.lastDurationMs) : ''}）`
+    : '尚未执行过巡检'
+  let nextText = ''
+  if (active) {
+    nextText = '当前巡检执行中'
+  } else if (sched.enabledCount === 0) {
+    nextText = '所有信息源已暂停'
+  } else if (sched.dueNowCount > 0) {
+    nextText = `即将开始（${sched.dueNowCount} 个源待执行）`
+  } else if (sched.nextRunAt) {
+    const targetHint =
+      sched.nextSources?.length > 1
+        ? `${sched.nextSources[0].source} 等 ${sched.nextSources.length} 源`
+        : sched.nextSource || ''
+    nextText = `${relFuture(sched.nextRunAt)}（${shortDate(sched.nextRunAt)}${targetHint ? ' · ' + targetHint : ''}）`
+  } else {
+    nextText = `每 ${sched.intervalHours || state.interval} 小时`
+  }
+
+  let findingsOpen = false
+  if (!active && last) {
+    if (patrolFindingsOpen !== null) findingsOpen = patrolFindingsOpen
+    else findingsOpen = last.id !== getDismissedPatrolId()
+  }
+
+  const headActions = active
+    ? `<span class="badge blue">${active.completed} / ${active.total} · ${active.percent}%</span>`
+    : last
+      ? `<button type="button" class="patrol-toggle" data-patrol-toggle="1">${findingsOpen ? '收起本次发现' : last.totals?.totalSaved ? '查看上次发现 (' + last.totals.totalSaved + ')' : '查看上次巡检结果'}</button>`
+      : ''
+
+  let bodyHtml = ''
+  if (active) {
+    const liveElapsed = Math.max(active.elapsedMs || 0, Date.now() - parseTs(active.startedAt))
+    const donePct = active.total > 0 ? Math.min(100, Math.round((active.completed / active.total) * 100)) : 0
+    const displayPct =
+      active.total > 0 ? Math.max(donePct, Math.min(96, Math.round(((active.completed + 0.35) / active.total) * 100))) : 100
+    const sourcePills = (active.sources || [])
+      .map((s) => {
+        const icon =
+          s.status === 'done'
+            ? '✓'
+            : s.status === 'running'
+              ? '◌'
+              : s.status === 'error'
+                ? '!'
+                : s.status === 'skipped'
+                  ? '⊘'
+                  : '·'
+        return `<span class="source-pill ${esc(s.status)}" title="${esc(s.error || s.name)}">${icon} ${esc(s.source)}${s.n ? ' +' + s.n : ''}</span>`
+      })
+      .join('')
+    bodyHtml = `<div class="patrol-progress-panel">
+      <div class="patrol-progress-top">
+        <div class="patrol-progress-title">
+          <span class="health-dot is-running"></span>
+          <b>正在巡检（${active.currentIndex || 1}/${active.total}）· ${esc(active.currentSourceName || active.currentSource || '准备中')}</b>
+          ${badge(patrolTriggerLabel(active))}
+        </div>
+        <div class="patrol-progress-stats">
+          <span>已耗时 <b id="patrol-elapsed">${fmtDuration(liveElapsed)}</b></span>
+          <span>已发现 <b>${active.totals?.totalSaved || 0}</b></span>
+          ${active.totals?.failed ? '<span class="error">异常 ' + active.totals.failed + '</span>' : ''}
+        </div>
+      </div>
+      <div class="patrol-meter-wrap">
+        <progress class="patrol-meter" max="100" value="${displayPct}" aria-label="巡检进度 ${donePct}%"></progress>
+      </div>
+      <div class="patrol-sources">${sourcePills}</div>
+      ${
+        active.findings?.length
+          ? '<div class="mt-12">' + renderFindingsCards(active.findings, patrolShowAll, 'running') + '</div>'
+          : ''
+      }
+    </div>`
+  } else if (last && findingsOpen) {
+    const failedSources = (last.sources || []).filter((s) => s.status === 'error')
+    const errorHtml = failedSources.length
+      ? `<div class="patrol-errors">${failedSources
+          .map(
+            (s) =>
+              `<div class="patrol-error-row"><span><b>${esc(s.name || s.source)}</b>：${esc(s.error || '采集失败')}</span><button type="button" data-scan="${esc(s.source)}">重试采集</button></div>`,
+          )
+          .join('')}</div>`
+      : ''
+    bodyHtml = `<div class="patrol-findings">
+      <div class="patrol-findings-head">
+        <div class="patrol-findings-summary">
+          <b>上次巡检发现</b>
+          ${patrolStatusBadge(last.status)}
+          ${badge(patrolTriggerLabel(last))}
+          <span>${esc(summarizeTotals(last.totals))}</span>
+          <span>· 成功 ${last.totals?.succeeded || 0}/${last.total}${last.totals?.skipped ? ' · 跳过 ' + last.totals.skipped : ''}${last.totals?.failed ? ' · 异常 ' + last.totals.failed : ''}</span>
+        </div>
+        <button type="button" class="patrol-dismiss" data-patrol-dismiss="${last.id}" title="关闭此提示直到下次巡检">不再提示 ×</button>
+      </div>
+      ${errorHtml}
+      ${renderFindingsCards(last.findings, patrolShowAll, last.status)}
+    </div>`
+  }
+
+  bar.innerHTML = `<div class="patrol-head">
+    <div class="patrol-meta">
+      <span class="patrol-meta-item"><span class="health-dot ${dotCls}"></span><span>上次巡检</span><strong>${esc(lastText)}</strong>${!active && sched.lastStatus ? patrolStatusBadge(sched.lastStatus) : ''}</span>
+      <span class="patrol-meta-item"><span>下次巡检</span><strong>${esc(nextText)}</strong></span>
+    </div>
+    <div class="patrol-actions">${headActions}</div>
+  </div>${bodyHtml}`
 }
 let stateTag
 async function api(path, data) {
@@ -94,8 +406,71 @@ function latestStories(docs) {
   }
   return [...grouped.values()]
 }
-function controls() {
+function saveViewState() {
+  if (!desk()) return
+  const vs = viewState[page]
+  vs.query = $('#query')?.value || ''
+  vs.source = $('#source')?.value || ''
+  vs.scope = $('#scope')?.value || ''
+  vs.selected = selected
+  vs.scroll = $('#list')?.scrollTop || 0
+}
+function syncQuickChips() {
+  const wrap = $('#quick-chips')
+  if (!wrap) return
+  const current = $('#scope')?.value || ''
+  const chips = intelPage()
+    ? [
+        ['', '综合优先'],
+        ['high', '高分 ≥65'],
+        ['recent', '最新'],
+        ['todo', '待复核'],
+        ['all', '展开全部'],
+      ]
+    : [
+        ['', '全部'],
+        ['todo', '待复核'],
+        ['due', '60天待办'],
+        ['revised', '附件修订'],
+        ['delta', '有历史版本'],
+      ]
+  wrap.innerHTML = chips
+    .map(
+      ([val, label]) =>
+        '<button type="button" class="' +
+        (current === val ? 'active' : '') +
+        '" data-quick-scope="' +
+        val +
+        '">' +
+        label +
+        '</button>',
+    )
+    .join('')
+}
+function syncClearBtn() {
+  const btn = $('#clear-query')
+  if (btn) btn.hidden = !$('#query')?.value
+}
+function setMobileDetail(open, pushHistory = false) {
+  const prev = mobileDetailOpen
+  mobileDetailOpen = !!open
+  $('#desk')?.classList.toggle('mobile-detail-open', mobileDetailOpen)
+  if (!isMobile()) return
+  if (mobileDetailOpen && !prev) {
+    mobileListScroll = window.scrollY
+    if (pushHistory) {
+      try {
+        history.pushState({ argusMobileDetail: true, page, id: selected }, '')
+      } catch {}
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  } else if (!mobileDetailOpen && prev) {
+    requestAnimationFrame(() => window.scrollTo({ top: mobileListScroll, behavior: 'instant' }))
+  }
+}
+function controls(restore = true) {
   const intel = intelPage()
+  const vs = viewState[page]
   const sources = [
     ...new Set([
       ...state.feeds.filter((f) => !!f.intel === intel).map((f) => f.source),
@@ -126,9 +501,19 @@ function controls() {
   $('#scope').innerHTML = Object.entries(choices)
     .map(([k, label]) => '<option value="' + k + '">' + label + '</option>')
     .join('')
-  $('#query').value = ''
+  if (restore) {
+    $('#query').value = vs.query || ''
+    $('#source').value = sources.includes(vs.source) ? vs.source : ''
+    $('#scope').value = Object.hasOwn(choices, vs.scope) ? vs.scope : ''
+  } else {
+    $('#query').value = ''
+    $('#source').value = ''
+    $('#scope').value = ''
+  }
   $('#query').placeholder = intel ? '搜索品牌、标题或主题，如 自主作业' : '搜索法规编号、标题或关联编号'
   $('#query').setAttribute('aria-label', $('#query').placeholder)
+  syncClearBtn()
+  syncQuickChips()
 }
 function visible() {
   const q = $('#query').value.trim().toLowerCase(),
@@ -162,45 +547,77 @@ function visible() {
 }
 function list() {
   const docs = visible()
-  $('#list').innerHTML =
+  const hasFilter = !!($('#query').value.trim() || $('#source').value || $('#scope').value)
+  const countHtml =
     '<div class="count">' +
-      docs.length +
-      (intelPage() && $('#scope').value !== 'all'
-        ? ' 条情报 · 已合并相似报道</div>'
-        : ' 条版本记录</div>') +
-      docs
-        .map(
-          (d) => `
+    docs.length +
+    (intelPage() && $('#scope').value !== 'all'
+      ? ' 条情报 · 已合并相似报道</div>'
+      : ' 条版本记录</div>')
+  if (!docs.length) {
+    $('#list').innerHTML =
+      countHtml +
+      `<div class="empty-state"><p>${hasFilter ? '当前筛选条件下没有匹配记录。' : '暂无已归档记录，可点击上方「立即巡检」开始采集。'}</p>${hasFilter ? '<button type="button" data-reset-filters="1">清空筛选条件</button>' : ''}</div>`
+    return
+  }
+  $('#list').innerHTML =
+    countHtml +
+    docs
+      .map(
+        (d) => `
     <button class="entry ${d.id === selected ? 'active' : ''}" data-id="${d.id}">
     <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + esc(d.kind)} <time>${esc(d.date || (d.cluster ? '日期待核' : d.captured.slice(0, 10)))}</time></div>
     <strong>${esc(name(d))}</strong>
     <div class="row"><code>${esc(d.ref)}</code><span>${d.reviewed ? '已复核' : pending(d) ? '● ' + esc(d.event) : d.cluster ? esc(d.kind) : d.fileCount ? d.fileCount + ' 份文件' : d.ext === 'json' ? '元数据' : d.prev ? '可对比' : '建档'}</span></div>
     ${d.nextDate ? '<div class="due">' + priorityBadge(d.priority) + ' ' + esc(d.stage) + '</div>' : ''}
     </button>`,
-        )
-        .join('') || ''
+      )
+      .join('')
 }
 function filter() {
+  syncClearBtn()
+  syncQuickChips()
+  saveViewState()
   const docs = visible()
-  if (!docs.some((d) => d.id === selected)) choose(docs[0]?.id)
-  else list()
+  if (!docs.some((d) => d.id === selected)) {
+    if (isMobile() && !mobileDetailOpen) {
+      selected = docs[0]?.id
+      if (desk()) viewState[page].selected = selected
+      list()
+      if (!selected) {
+        doc = null
+        $('#detail').innerHTML = '<div class="empty-state"><p>暂无匹配记录</p></div>'
+      }
+      return
+    }
+    choose(docs[0]?.id)
+  } else {
+    list()
+  }
 }
 async function choose(id, keep = false) {
+  const sameDoc = doc?.id === id
+  if (!sameDoc) {
+    reviewDirty = false
+    reviewDraft = null
+    returnTab = null
+  }
   selected = id
+  if (desk()) viewState[page].selected = id
   const seq = ++request
   list()
   if (!id) {
     doc = null
-    $('#detail').innerHTML = '<p>暂无匹配记录</p>'
+    $('#detail').innerHTML = '<div class="empty-state"><p>暂无匹配记录</p></div>'
     return
   }
-  if (doc?.id !== id) $('#detail').innerHTML = '<p>正在读取档案…</p>'
+  if (!sameDoc) $('#detail').innerHTML = '<p>正在读取档案…</p>'
   const next = await api('version/' + id)
   if (seq !== request) return
   doc = next
   if (!keep) tab = doc.prev ? 'diff' : 'impact'
   if (attachment?.vid !== id || !keep) attachment = null
-  render()
+  render(keep)
   if (!keep) $('#detail').scrollTop = 0
 }
 function excerpt(d) {
@@ -288,12 +705,49 @@ function analysisText(d, ai) {
       .join('')
   )
 }
-function render() {
+function highlightText(line, q) {
+  if (!q) return esc(line)
+  const lower = line.toLowerCase()
+  const needle = q.toLowerCase()
+  let out = '',
+    pos = 0
+  while (true) {
+    const idx = lower.indexOf(needle, pos)
+    if (idx === -1) {
+      out += esc(line.slice(pos))
+      break
+    }
+    out += esc(line.slice(pos, idx)) + '<mark>' + esc(line.slice(idx, idx + needle.length)) + '</mark>'
+    pos = idx + needle.length
+  }
+  return out
+}
+function render(preserveState = false) {
   const d = doc
+  if (!d) return
+  const prevScroll = preserveState ? $('#detail').scrollTop : 0
+  const prevFind = preserveState && tab === 'original' ? $('#find')?.value || '' : ''
+  const prevEditorial = preserveState && tab === 'diff' ? !!$('#editorial')?.checked : false
+  if (tab === 'review' && reviewDirty && $('#memo')) {
+    reviewDraft = { memo: $('#memo').value, reviewed: !!$('#reviewed')?.checked }
+  }
   const filesOpen = $('.tracking details')?.open
   const datesOpen = $('.timeline details')?.open
   const tabs = { diff: '版本对比', impact: '技术影响', original: '原文证据', review: '人工复核' }
+  const docs = visible()
+  const curIdx = docs.findIndex((x) => x.id === d.id)
+  const prevId = curIdx > 0 ? docs[curIdx - 1].id : ''
+  const nextId = curIdx >= 0 && curIdx < docs.length - 1 ? docs[curIdx + 1].id : ''
+  const mobileBar = `<div class="mobile-detail-bar">
+    <button type="button" class="back-btn" data-mobile-back="1">← 返回列表</button>
+    <div class="mobile-detail-nav">
+      ${curIdx >= 0 ? '<span>' + (curIdx + 1) + ' / ' + docs.length + '</span>' : ''}
+      <button type="button" data-mobile-nav="${prevId}" ${prevId ? '' : 'disabled'}>上一条</button>
+      <button type="button" data-mobile-nav="${nextId}" ${nextId ? '' : 'disabled'}>下一条</button>
+    </div>
+  </div>`
   $('#detail').innerHTML = `
+    ${mobileBar}
     <div class="row">${badge(d.kind, 'blue')} ${badge(d.reviewed ? '已复核' : d.event, d.reviewed ? 'ok' : '')}<time>${esc(d.source)}　${esc(d.ref)}</time></div>
     <h2>${esc(name(d))}</h2>
     ${name(d) !== d.title ? '<p class="subtitle">' + esc(d.title) + '</p>' : ''}
@@ -323,7 +777,7 @@ function render() {
     const plus = d.changes.filter((c) => c.type === '+').length
     panel.innerHTML = `<div class="row"><b>差异行</b>${badge('+ ' + plus, 'ok')}${badge('− ' + (d.changes.length - plus), 'red')}<time>疑似编排变化 ${d.changes.length - core.length} 行</time></div>
       <p class="legend">${esc(d.prior.ref)}　→　${esc(d.ref)}</p>
-      <label><input type="checkbox" id="editorial"> 包含脚注编号、修订标记等疑似编排变化</label><div id="changes"></div>`
+      <label><input type="checkbox" id="editorial" ${prevEditorial ? 'checked' : ''}> 包含脚注编号、修订标记等疑似编排变化</label><div id="changes"></div>`
     const draw = () => {
       const rows = $('#editorial').checked
         ? d.changes
@@ -417,7 +871,11 @@ function render() {
   }
   if (tab === 'original') {
     const source = attachment || d
+    const returnBar = returnTab
+      ? `<div class="cite-return-bar"><span>已从「${esc(tabs[returnTab] || returnTab)}」定位到原文引文</span><button type="button" data-return-tab="${esc(returnTab)}">← 返回${esc(tabs[returnTab] || '')}</button></div>`
+      : ''
     panel.innerHTML =
+      returnBar +
       (attachment
         ? `<div class="row"><b>${esc(source.role)} · ${esc(source.name)}</b>
       <button data-tab="original">返回通报</button>
@@ -431,28 +889,46 @@ function render() {
     ${d.source === 'ISO' && d.ext === 'json' ? '<p>基于 ' + link('https://www.iso.org/open-data.html', 'ISO Open Data') + ' iso_deliverables_metadata · ' + link('https://opendatacommons.org/licenses/by/1-0/', 'ODC-By 1.0') + '</p>' : ''}
     ${['ISO', 'SC19'].includes(d.source) && d.ext === 'html' ? '<p>ISO 官方目录原始表格行，仅记录编号、标题与项目阶段。</p>' : ''}
     <p>行号对应归档提取文本，图表和排版以下载快照为准。</p>
-    <input id="find" type="search" placeholder="在本版原文中检索"><div id="text"></div>`
+    <div class="find-bar"><input id="find" type="search" placeholder="在本版原文中检索" value="${esc(prevFind)}"><span class="find-count" id="find-count"></span></div><div id="text"></div>`
     const rows = source.body.split('\n')
     const draw = () => {
-      const q = $('#find').value.toLowerCase()
+      const q = $('#find').value.trim()
+      const ql = q.toLowerCase()
+      let matched = 0
       $('#text').innerHTML =
         rows
-          .map((s, i) =>
-            s.toLowerCase().includes(q)
-              ? '<div id="l' + (i + 1) + '"><code>' + (i + 1) + '</code>' + esc(s) + '</div>'
-              : '',
-          )
+          .map((s, i) => {
+            if (ql && !s.toLowerCase().includes(ql)) return ''
+            matched++
+            return '<div id="l' + (i + 1) + '"><code>' + (i + 1) + '</code><span>' + highlightText(s, q) + '</span></div>'
+          })
           .join('') || '<p>未找到匹配文字</p>'
+      if ($('#find-count')) {
+        $('#find-count').textContent = q ? `命中 ${matched} / ${rows.length} 行` : `共 ${rows.length} 行`
+      }
     }
     $('#find').oninput = draw
     draw()
   }
   if (tab === 'review') {
-    panel.innerHTML = `<h3>本版复核记录</h3><textarea maxlength="1500" rows="7" id="memo" placeholder="记录适用机型、技术判断、待办及责任人">${esc(d.memo)}</textarea>
-    <div class="row"><label><input type="checkbox" id="reviewed" ${d.reviewed ? 'checked' : ''}> 已完成复核</label><button id="save" class="primary">保存记录</button></div>`
+    const memoVal = reviewDirty && reviewDraft ? reviewDraft.memo : d.memo
+    const revVal = reviewDirty && reviewDraft ? reviewDraft.reviewed : !!d.reviewed
+    panel.innerHTML = `<div class="row"><h3>本版复核记录</h3>${reviewDirty ? '<span class="review-dirty">● 有未保存更改</span>' : ''}</div>
+    <textarea maxlength="1500" rows="7" id="memo" placeholder="记录适用机型、技术判断、待办及责任人">${esc(memoVal)}</textarea>
+    <div class="row"><label><input type="checkbox" id="reviewed" ${revVal ? 'checked' : ''}> 已完成复核</label><button id="save" class="primary">保存记录</button></div>`
+    const markDirty = () => {
+      reviewDirty = true
+      reviewDraft = { memo: $('#memo').value, reviewed: !!$('#reviewed').checked }
+      if (!$('.review-dirty')) {
+        $('#panel h3')?.insertAdjacentHTML('afterend', '<span class="review-dirty">● 有未保存更改</span>')
+      }
+    }
+    $('#memo').oninput = markDirty
+    $('#reviewed').onchange = markDirty
   }
   if (filesOpen) $('.tracking details')?.setAttribute('open', '')
   if (datesOpen) $('.timeline details')?.setAttribute('open', '')
+  if (preserveState) $('#detail').scrollTop = prevScroll
 }
 function trends() {
   const groups = new Map()
@@ -488,8 +964,25 @@ function trends() {
     )
     .join('')
 }
-function other() {
-  const { feeds, runs, jobs, ai } = state
+function other(force = false) {
+  const { feeds, runs, jobs, ai, patrol } = state
+  if (page === 'settings') {
+    otherFingerprint = ''
+    renderSettings(force)
+    return
+  }
+  const fp =
+    page +
+    ':' +
+    JSON.stringify(
+      page === 'explore'
+        ? state.explore
+        : page === 'feeds'
+          ? { feeds, busy: state.busy }
+          : { runs, jobs, aiCalls: ai.calls, aiTokens: ai.tokens, recent: patrol?.recent, webhook: state.webhook },
+    )
+  if (!force && fp === otherFingerprint) return
+  otherFingerprint = fp
   if (page === 'explore') {
     const { candidates, queries, searches, limit } = state.explore
     const configured = feeds.some((f) => f.source === 'WEB')
@@ -508,25 +1001,80 @@ function other() {
         ) => `<div class="feed"><div><b>${esc(c.host)}</b>　${badge({ follow: '已关注', ignore: '已忽略' }[c.decision] || '待核实', c.decision === 'follow' ? 'ok' : '')}<p>${c.channels} 个渠道 · ${c.hits} 篇文章 · 最高 ${c.peak} 分</p></div>
       <div class="actions"><button data-jump="${c.sample}">查看线索</button><button data-domain="${esc(c.host)}" data-flag="${c.decision === 'follow' ? '' : 'follow'}">${c.decision === 'follow' ? '取消关注' : '关注'}</button><button data-domain="${esc(c.host)}" data-flag="${c.decision === 'ignore' ? '' : 'ignore'}">${c.decision === 'ignore' ? '恢复' : '忽略'}</button></div></div>`,
       )
-      .join('')}`
+      .join('') || '<p>暂无候选来源。</p>'}`
   }
-  if (page === 'feeds')
-    $('#other').innerHTML = feeds
-      .map(
-        (
-          f,
-        ) => `<div class="feed"><div><h3>${link(f.url, f.name)}　${badge(f.enabled ? f.status : '已暂停', f.status === '采集异常' ? 'red' : '')}</h3>
-    <p>${esc(f.scope)}</p><p>上次成功　${date(f.success)}　　下次巡检　${!f.enabled ? '暂停' : f.due > Date.now() ? date(f.due) : '等待执行'}</p>
+  if (page === 'feeds') {
+    const enabledCount = feeds.filter((f) => f.enabled).length
+    const failedCount = feeds.filter((f) => f.enabled && f.status === '采集异常').length
+    $('#other').innerHTML =
+      `<div class="feeds-toolbar"><div class="feeds-toolbar-stats"><b>信息源概览</b>${badge('已启用 ' + enabledCount + ' / ' + feeds.length, 'blue')}${failedCount ? badge('异常 ' + failedCount, 'red') : badge('全部正常', 'ok')}</div></div>` +
+      feeds
+        .map((f) => {
+          const lastDesc = f.success ? `${relPast(f.success)}（${shortDate(f.success)}）` : '尚未成功'
+          const nextDesc = !f.enabled
+            ? '已暂停'
+            : f.due > Date.now()
+              ? `${relFuture(f.due)}（${shortDate(f.due)}）`
+              : '等待执行'
+          const statusCls =
+            !f.enabled ? '' : f.status === '采集异常' ? 'red' : f.status === '采集中' ? 'blue' : f.status === '正常' ? 'ok' : 'amber'
+          return `<div class="feed"><div><h3>${link(f.url, f.name)}　${badge(f.enabled ? f.status : '已暂停', statusCls)}</h3>
+    <p>${esc(f.scope)}</p><p>上次成功：<b>${esc(lastDesc)}</b>　·　下次巡检：<b>${esc(nextDesc)}</b></p>
     ${f.note ? '<span class="error">' + esc(f.note) + '</span>' : ''}</div>
-    <div class="actions"><button data-toggle="${f.source}">${f.enabled ? '暂停' : '启用'}</button><button data-scan="${f.source}" ${!f.enabled || state.busy ? 'disabled' : ''}>立即采集</button></div></div>`,
-      )
-      .join('')
-  if (page === 'log')
+    <div class="actions"><button data-toggle="${f.source}">${f.enabled ? '暂停' : '启用'}</button><button data-scan="${f.source}" ${!f.enabled || state.busy ? 'disabled' : ''}>${state.busy === f.source ? '采集中…' : '立即采集'}</button></div></div>`
+        })
+        .join('')
+  }
+  if (page === 'log') {
+    const recentPatrols = patrol?.recent || []
+    const patrolHistoryHtml = recentPatrols.length
+      ? `<div class="patrol-history-list">${recentPatrols
+          .map(
+            (p) => `<div class="patrol-history-row">
+              <div class="left">
+                ${patrolStatusBadge(p.status)}
+                ${badge(patrolTriggerLabel(p), 'blue')}
+                <span>${esc(shortDate(p.startedAt))}</span>
+                <span>耗时 ${esc(p.endedAt ? fmtDuration(p.durationMs) : '进行中')}</span>
+              </div>
+              <div class="right">
+                <span>${esc(summarizeTotals(p.totals))}</span>
+                <span>源 ${p.totals?.succeeded || 0}/${p.total}${p.totals?.failed ? ' · 异常 ' + p.totals.failed : ''}</span>
+              </div>
+            </div>`,
+          )
+          .join('')}</div>`
+      : '<p>暂无完整巡检轮次记录。</p>'
+    const jobsHtml = jobs.length
+      ? jobs
+          .map(
+            (j) => `<div class="job-row">
+              <div><button type="button" class="job-link" data-jump="${j.vid}">${esc(j.ref)}</button> · ${badge(j.kind, 'blue')} ${badge(j.status, j.status === '完成' ? 'ok' : j.status === '失败' ? 'red' : 'amber')} <span>${esc(j.detail)}</span></div>
+              ${j.status === '失败' && j.kind === '通知' ? '<button data-retry="' + j.vid + '">重试通知</button>' : ''}
+            </div>`,
+          )
+          .join('')
+      : '<p>暂无后台任务</p>'
+    const runsHtml = runs.length
+      ? runs
+          .map((r) => {
+            const dur = r.ended ? fmtDuration(Math.max(0, parseTs(r.ended) - parseTs(r.started))) : '进行中'
+            return `<div class="log">
+              <time title="${esc(date(r.started))}">${esc(shortDate(r.started))}</time>
+              <b>${esc(r.source)}</b>
+              <span>入库 ${r.n}</span>
+              <span>${esc(dur)}</span>
+              <span class="${r.error ? 'error' : ''}">${esc(r.error || (r.ended ? '成功' : '进行中'))}</span>
+            </div>`
+          })
+          .join('')
+      : '<p>暂无单源采集记录</p>'
     $('#other').innerHTML =
       `<h3>今日 AI 用量 · UTC</h3><p>${ai.calls} / ${ai.limit} 次请求，已回报 ${fmtNum(ai.tokens)} Token，${ai.missing} 次无用量数据。Webhook ${state.webhook ? '已配置' : '未配置'}。</p>
-    <h3>后台任务</h3>${jobs.map((j) => '<p>' + esc(j.ref) + ' · ' + esc(j.kind) + ' · ' + esc(j.status) + ' ' + esc(j.detail) + (j.status === '失败' && j.kind === '通知' ? '<button data-retry="' + j.vid + '">重试</button>' : '') + '</p>').join('') || '<p>暂无后台任务</p>'}
-    <h3>最近 100 次采集</h3>${runs.map((r) => '<div class="log"><time>' + date(r.started) + '</time><b>' + esc(r.source) + '</b><span>入库 ' + r.n + '</span><span class="' + (r.error ? 'error' : '') + '">' + esc(r.error || (r.ended ? '成功' : '进行中')) + '</span></div>').join('')}`
-  if (page === 'settings') renderSettings(false)
+    <h3>最近巡检轮次</h3>${patrolHistoryHtml}
+    <h3>后台任务</h3>${jobsHtml}
+    <h3>最近 100 次单源采集</h3>${runsHtml}`
+  }
 }
 function settingsUsageHtml() {
   const ai = state.ai || {}
@@ -547,37 +1095,37 @@ function settingsUsageHtml() {
         ? badge('直连就绪', 'ok')
         : badge('待配置', 'amber')
   return `<div class="card">
-    <div class="row" style="margin-bottom:10px"><h3>运行状态与今日额度 · UTC</h3>${statusBadge}</div>
-    <p style="margin-top:0">${esc(modeLabel)} · ${ai.model ? '当前模型 <code>' + esc(ai.model) + '</code>' : '尚未启用模型'} · ${cfg.autoAnalyze === false ? '仅手动分析' : '新法规自动入队'}</p>
-    <p style="margin-top:0">${cfg.customized ? '配置来源：网页自定义（更新于 ' + date(cfg.updated) + '）' : '配置来源：环境变量默认'}</p>
+    <div class="row mb-10"><h3>运行状态与今日额度 · UTC</h3>${statusBadge}</div>
+    <p class="mt-0">${esc(modeLabel)} · ${ai.model ? '当前模型 <code>' + esc(ai.model) + '</code>' : '尚未启用模型'} · ${cfg.autoAnalyze === false ? '仅手动分析' : '新法规自动入队'}</p>
+    <p class="mt-0">${cfg.customized ? '配置来源：网页自定义（更新于 ' + date(cfg.updated) + '）' : '配置来源：环境变量默认'}</p>
     <div class="row"><b>今日已用 ${calls} / ${limit} 次</b><span>${limit === 0 ? '已暂停调用' : pct + '%'}</span></div>
-    <div class="quota-bar"><span class="${barCls}" style="width:${pct}%"></span></div>
+    <progress class="quota-meter ${barCls}" max="100" value="${pct}" aria-label="今日 AI 调用额度 ${pct}%"></progress>
     <div class="stat-grid">
       <div class="stat-box"><span>今日总 Token</span><strong>${fmtNum(ai.tokens)}</strong></div>
       <div class="stat-box"><span>输入 Token</span><strong>${fmtNum(ai.inputTokens)}</strong></div>
       <div class="stat-box"><span>输出 Token</span><strong>${fmtNum(ai.outputTokens)}</strong></div>
     </div>
     ${ai.missing ? '<p class="field-hint">注：今日有 ' + ai.missing + ' 次请求未返回 Token 明细。</p>' : ''}
-    <h3 style="margin-top:16px">近 7 天用量统计 · UTC</h3>
+    <h3 class="mt-16">近 7 天用量统计 · UTC</h3>
     ${
       history.length
-        ? `<table class="usage-table"><thead><tr><th>日期</th><th class="num">请求</th><th class="num">总 Token</th><th class="num">输入 / 输出</th></tr></thead><tbody>${history
+        ? `<div class="table-scroll"><table class="usage-table"><thead><tr><th>日期</th><th class="num">请求</th><th class="num">总 Token</th><th class="num">输入 / 输出</th></tr></thead><tbody>${history
             .map(
               (h) =>
                 `<tr><td>${esc(h.day)}</td><td class="num">${h.calls}</td><td class="num">${fmtNum(h.tokens)}</td><td class="num">${fmtNum(h.input)} / ${fmtNum(h.output)}</td></tr>`,
             )
-            .join('')}</tbody></table>`
+            .join('')}</tbody></table></div>`
         : '<p>近 7 天暂无 AI 调用记录。</p>'
     }
-    <h3 style="margin-top:16px">最近调用明细</h3>
+    <h3 class="mt-16">最近调用明细</h3>
     ${
       recent.length
-        ? `<table class="usage-table"><thead><tr><th>时间</th><th>文档</th><th class="num">Token</th></tr></thead><tbody>${recent
+        ? `<div class="table-scroll"><table class="usage-table"><thead><tr><th>时间</th><th>文档</th><th class="num">Token</th></tr></thead><tbody>${recent
             .map(
               (r) =>
                 `<tr><td>${date(r.created)}</td><td>${esc(r.ref || (r.vid ? '#' + r.vid : '—'))}</td><td class="num">${fmtNum(r.tokens)}</td></tr>`,
             )
-            .join('')}</tbody></table>`
+            .join('')}</tbody></table></div>`
         : '<p>暂无调用明细。</p>'
     }
   </div>`
@@ -586,12 +1134,12 @@ function probeResultHtml() {
   if (!probeState) return ''
   if (probeState.loading) return '<div class="probe-box">正在发送真实模型与工具调用（read）探测请求，请稍候…</div>'
   if (!probeState.ok)
-    return `<div class="probe-box fail"><b>连通性测试失败</b><p style="margin:4px 0 0;color:inherit">${esc(probeState.error)}</p></div>`
+    return `<div class="probe-box fail"><b>连通性测试失败</b><p class="probe-line">${esc(probeState.error)}</p></div>`
   const u = probeState.usage || {}
   return `<div class="probe-box ok">
     <b>连通性测试通过 · ${esc(probeState.latencyMs)} ms</b>
-    <p style="margin:4px 0 0;color:inherit">模型：<code>${esc(probeState.model)}</code> · 协议：${esc(probeState.api)} · 工具调用（read）：${probeState.toolCallOk ? '已通过' : '未触发（模型直接回复）'}${u.total ? ' · 消耗 ' + fmtNum(u.total) + ' Tokens' : ''}</p>
-    ${probeState.reply ? '<p style="margin:4px 0 0;color:inherit">返回：' + esc(probeState.reply) + '</p>' : ''}
+    <p class="probe-line">模型：<code>${esc(probeState.model)}</code> · 协议：${esc(probeState.api)} · 工具调用（read）：${probeState.toolCallOk ? '已通过' : '未触发（模型直接回复）'}${u.total ? ' · 消耗 ' + fmtNum(u.total) + ' Tokens' : ''}</p>
+    ${probeState.reply ? '<p class="probe-line">返回：' + esc(probeState.reply) + '</p>' : ''}
   </div>`
 }
 function readSettingsDraft() {
@@ -696,7 +1244,7 @@ function renderSettings(force = false) {
           <input id="cfg-api-key" type="password" autocomplete="new-password" placeholder="${cfg.hasApiKey ? '留空则继续使用当前已保存密钥' : '输入 API Key（保存时 AES-256-GCM 加密）'}" />
           ${
             cfg.apiKeySource === 'saved' || cfg.apiKeySource === 'unreadable'
-              ? '<label style="margin-top:6px;font-weight:400"><input type="checkbox" id="cfg-clear-key"> 清除已保存的自定义 API Key</label>'
+              ? '<label class="inline-check"><input type="checkbox" id="cfg-clear-key"> 清除已保存的自定义 API Key</label>'
               : ''
           }
         </div>
@@ -780,6 +1328,68 @@ function renderSettings(force = false) {
     }
   })
 }
+function renderSummary() {
+  const box = $('#summary')
+  if (!state || !box) return
+  box.hidden = page === 'settings'
+  if (box.hidden) return
+  const { feeds, docs } = state
+  const enabled = feeds.filter((f) => f.enabled)
+  const failed = enabled.filter((f) => f.status === '采集异常')
+  const regs = docs.filter((d) => !d.cluster)
+  const stories = latestStories(docs.filter((d) => d.cluster))
+  const curScope = desk() ? $('#scope')?.value || '' : ''
+  box.innerHTML = [
+    ['法规与标准版本', regs.length, 'docs', ''],
+    ['法规待复核', regs.filter(pending).length, 'docs', 'todo'],
+    ['行业情报', stories.length, 'intel', ''],
+    ['异常来源', failed.length + ' / ' + enabled.length, 'feeds', ''],
+  ]
+    .map(([title, value, p, f], i) => {
+      const activeTile = page === p && (p === 'feeds' || curScope === f)
+      const cls = [i === 3 && failed.length ? 'alert' : '', activeTile ? 'active-tile' : ''].filter(Boolean).join(' ')
+      return (
+        '<button class="' +
+        cls +
+        '" data-page="' +
+        p +
+        '" data-filter="' +
+        f +
+        '">' +
+        title +
+        '<strong>' +
+        value +
+        '</strong></button>'
+      )
+    })
+    .join('')
+}
+function schedulePoll() {
+  clearTimeout(pollTimer)
+  const active = !!(state?.patrol?.active || state?.busy)
+  const delay = active ? 1500 : 6500
+  pollTimer = setTimeout(async () => {
+    if (!document.hidden) {
+      try {
+        await refresh()
+      } catch {}
+    }
+    schedulePoll()
+  }, delay)
+}
+function syncClockTicker() {
+  clearInterval(clockTimer)
+  const active = !!state?.patrol?.active
+  clockTimer = setInterval(() => {
+    if (document.hidden || !state) return
+    if (state.patrol?.active) {
+      const el = $('#patrol-elapsed')
+      if (el) el.textContent = fmtDuration(Math.max(0, Date.now() - parseTs(state.patrol.active.startedAt)))
+    } else {
+      renderPatrolBar()
+    }
+  }, active ? 1000 : 30000)
+}
 async function refresh() {
   const next = await api('state')
   if (state === next || JSON.stringify(state) === JSON.stringify(next)) return
@@ -793,42 +1403,54 @@ async function refresh() {
       previous?.checked !== updated.checked ||
       previous?.trackingStatus !== updated.trackingStatus)
   const first = !state
+  const nextActive = !!next.patrol?.active
+  const nextLast = next.patrol?.last
   state = next
-  if (first) controls()
-  const { feeds, docs, busy, ai, interval } = state,
-    enabled = feeds.filter((f) => f.enabled),
-    failed = enabled.filter((f) => f.status === '采集异常')
-  $('#scan').disabled = !!busy
-  $('#scan').textContent = busy ? busy + ' 采集中…' : '↻　立即巡检'
-  $('#health').textContent = '每 ' + interval + ' 小时巡检'
+  if (first) {
+    lastPatrolNoticeId = nextLast?.id || 0
+    controls(false)
+  }
+  if (wasPatrolActive && !nextActive && nextLast && nextLast.id !== lastPatrolNoticeId) {
+    lastPatrolNoticeId = nextLast.id
+    patrolFindingsOpen = true
+    patrolShowAll = false
+    const t = nextLast.totals || {}
+    const msg =
+      t.totalSaved > 0
+        ? `巡检完成：${summarizeTotals(t)}${t.failed ? '（异常 ' + t.failed + ' 源）' : ''}`
+        : t.failed > 0
+          ? `巡检结束，但有 ${t.failed} 个来源采集异常`
+          : nextLast.status === 'skipped'
+            ? '巡检结束：相关来源均已跳过，未执行实际抓取'
+            : '巡检完成：暂无新增法规或情报变更'
+    toast(msg, t.failed > 0 ? 'error' : nextLast.status === 'skipped' ? 'info' : 'ok')
+  } else if (!first && nextLast && nextLast.id > lastPatrolNoticeId && !nextActive) {
+    lastPatrolNoticeId = nextLast.id
+    patrolFindingsOpen = true
+    patrolShowAll = false
+  }
+  wasPatrolActive = nextActive
+  const { busy, ai } = state
+  const active = state.patrol?.active
+  $('#scan').disabled = !!(busy || active)
+  $('#scan').textContent = active
+    ? `巡检中 ${active.completed}/${active.total}…`
+    : busy
+      ? busy + ' 采集中…'
+      : '↻　立即巡检'
+  renderPatrolBar()
   const relay =
-    ai.relayOnline === undefined ? (ai.mode === 'direct' && ai.model ? '独立 API · ' : '') : ai.relayOnline ? 'Magpie 在线 · ' : 'Magpie 离线 · '
+    ai.relayOnline === undefined
+      ? ai.mode === 'direct' && ai.model
+        ? '独立 API · '
+        : ''
+      : ai.relayOnline
+        ? 'Magpie 在线 · '
+        : 'Magpie 离线 · '
   $('#model').textContent = ai.model
     ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + ai.limit
     : 'AI 未配置'
-  const regs = docs.filter((d) => !d.cluster),
-    stories = latestStories(docs.filter((d) => d.cluster))
-  $('#summary').innerHTML = [
-    ['法规与标准版本', regs.length, 'docs', ''],
-    ['法规待复核', regs.filter(pending).length, 'docs', 'todo'],
-    ['行业情报', stories.length, 'intel', ''],
-    ['异常来源', failed.length + ' / ' + enabled.length, 'feeds', ''],
-  ]
-    .map(
-      ([title, value, p, f], i) =>
-        '<button class="' +
-        (i === 3 && failed.length ? 'alert' : '') +
-        '" data-page="' +
-        p +
-        '" data-filter="' +
-        f +
-        '">' +
-        title +
-        '<strong>' +
-        value +
-        '</strong></button>',
-    )
-    .join('')
+  renderSummary()
   if (desk()) {
     filter()
     if ((changed || tracked) && selected && selected === doc?.id) {
@@ -836,7 +1458,7 @@ async function refresh() {
       const current = await api('version/' + selected)
       if (seq !== request) return
       doc = current
-      if (tab === 'impact') render()
+      if (tab === 'impact') render(true)
       else if (tracked && $('.tracking')) {
         const open = $('.tracking details')?.open
         $('.tracking').outerHTML = fileLinks(doc)
@@ -844,20 +1466,105 @@ async function refresh() {
       }
     }
   } else other()
+  syncClockTicker()
 }
-$('#query').oninput = $('#source').onchange = $('#scope').onchange = filter
+$('#query').oninput = $('#source').onchange = $('#scope').onchange = () => {
+  filter()
+  renderSummary()
+}
+window.addEventListener('popstate', () => {
+  if (mobileDetailOpen && isMobile()) setMobileDetail(false, false)
+})
+window.addEventListener('resize', () => {
+  if (!isMobile()) {
+    if (mobileDetailOpen) {
+      mobileDetailOpen = false
+      $('#desk')?.classList.remove('mobile-detail-open')
+    }
+    if (desk() && selected && doc?.id !== selected) choose(selected)
+  }
+})
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('button')
   if (!b) return
   const a = b.dataset
-  if (a.domain) await act({ type: 'decide', host: a.domain, decision: a.flag })
+  if (b.id === 'clear-query') {
+    $('#query').value = ''
+    filter()
+    renderSummary()
+    $('#query').focus()
+    return
+  }
+  if (a.resetFilters) {
+    $('#query').value = ''
+    $('#source').value = ''
+    $('#scope').value = ''
+    filter()
+    renderSummary()
+    return
+  }
+  if (a.quickScope !== undefined) {
+    $('#scope').value = a.quickScope
+    filter()
+    renderSummary()
+    return
+  }
+  if (a.mobileBack) {
+    if (history.state?.argusMobileDetail) history.back()
+    else setMobileDetail(false, false)
+    return
+  }
+  if (a.mobileNav) {
+    await choose(+a.mobileNav)
+    window.scrollTo({ top: 0, behavior: 'instant' })
+    return
+  }
+  if (a.patrolToggle) {
+    const last = state?.patrol?.last
+    const currentlyOpen =
+      patrolFindingsOpen !== null ? patrolFindingsOpen : last && last.id !== getDismissedPatrolId()
+    patrolFindingsOpen = !currentlyOpen
+    renderPatrolBar()
+    return
+  }
+  if (a.patrolDismiss) {
+    setDismissedPatrolId(+a.patrolDismiss)
+    patrolFindingsOpen = false
+    renderPatrolBar()
+    return
+  }
+  if (a.patrolMore) {
+    patrolShowAll = !patrolShowAll
+    renderPatrolBar()
+    return
+  }
+  if (a.returnTab) {
+    attachment = null
+    tab = a.returnTab
+    returnTab = null
+    render()
+    return
+  }
+  if (a.domain) {
+    await act({ type: 'decide', host: a.domain, decision: a.flag })
+    toast(a.flag === 'follow' ? '已关注 ' + a.domain : a.flag === 'ignore' ? '已忽略 ' + a.domain : '已恢复 ' + a.domain, 'ok')
+    return
+  }
   if (a.evidence) a.jump = a.evidence
   if (a.theme) a.page = 'intel'
   if (a.page || a.jump) {
-    page = a.jump ? (state.docs.find((d) => d.id === +a.jump)?.cluster ? 'intel' : 'docs') : a.page
-    document
-      .querySelectorAll('nav button')
-      .forEach((v) => v.classList.toggle('active', v.dataset.page === page))
+    saveViewState()
+    const targetDoc = a.jump ? state.docs.find((d) => d.id === +a.jump) : null
+    if (a.jump && !targetDoc) {
+      toast('未找到该记录，可能已被清理或尚未加载', 'error')
+      return
+    }
+    page = a.jump ? (targetDoc?.cluster ? 'intel' : 'docs') : a.page
+    document.querySelectorAll('nav button').forEach((v) => {
+      const active = v.dataset.page === page
+      v.classList.toggle('active', active)
+      if (active && isMobile()) v.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' })
+    })
     $('#heading').textContent = {
       docs: '海外拖拉机法规追踪',
       intel: '海外农机行业情报',
@@ -872,43 +1579,81 @@ document.addEventListener('click', async (e) => {
       settingsDirty = false
       settingsMode = state.settings?.mode || ''
     }
-    if (desk()) controls()
-    if (a.theme) $('#query').value = a.theme
+    if (desk()) controls(!a.jump && a.filter === undefined && !a.theme)
+    if (a.theme) {
+      $('#query').value = a.theme
+      $('#source').value = ''
+      $('#scope').value = ''
+      syncClearBtn()
+      syncQuickChips()
+    }
     if (a.filter !== undefined) {
       $('#scope').value = a.filter
       $('#query').value = $('#source').value = ''
+      syncClearBtn()
+      syncQuickChips()
     }
+    renderSummary()
     if (a.jump) {
       if (intelPage()) $('#scope').value = 'all'
+      syncQuickChips()
+      renderSummary()
       await choose(+a.jump)
-      $('#list .active')?.scrollIntoView({ block: 'nearest' })
-      $('#detail').scrollIntoView({ block: 'nearest' })
+      if (isMobile()) {
+        setMobileDetail(true, true)
+      } else {
+        $('#list .active')?.scrollIntoView({ block: 'nearest' })
+        $('#detail').scrollIntoView({ block: 'nearest' })
+      }
     } else if (desk()) {
-      selected = undefined
-      filter()
-      $('#list').scrollTop = 0
-    } else other()
+      setMobileDetail(false, false)
+      const savedId = viewState[page].selected
+      const docs = visible()
+      const targetId = docs.some((d) => d.id === savedId) ? savedId : docs[0]?.id
+      const sameShown = targetId && doc?.id === targetId
+      selected = targetId
+      viewState[page].selected = targetId
+      saveViewState()
+      list()
+      if (!isMobile()) {
+        if (targetId) await choose(targetId, !!sameShown)
+        else {
+          doc = null
+          $('#detail').innerHTML = '<div class="empty-state"><p>暂无匹配记录</p></div>'
+        }
+      }
+      $('#list').scrollTop = viewState[page].scroll || 0
+    } else {
+      setMobileDetail(false, false)
+      other(true)
+    }
+    return
   }
   if (a.id) {
     await choose(+a.id)
-    if (innerWidth < 800) $('#detail').scrollIntoView()
+    if (isMobile()) setMobileDetail(true, true)
+    return
   }
   if (a.tab) {
     ++request
     attachment = null
+    returnTab = null
     tab = a.tab
     render()
+    return
   }
   if (a.file) {
     const seq = ++request
     const file = await api('evidence/' + a.file)
     if (seq !== request || file.vid !== selected) return
+    if (tab !== 'original') returnTab = tab
     attachment = file
     tab = 'original'
     render()
     if (!a.line) $('#panel').scrollIntoView({ block: 'nearest' })
   }
   if (a.line && !a.file) {
+    if (tab !== 'original') returnTab = tab
     if (a.old === '1') await choose(doc.prev)
     attachment = null
     tab = 'original'
@@ -920,20 +1665,41 @@ document.addEventListener('click', async (e) => {
       line.classList.add('focus')
       line.scrollIntoView({ block: 'center' })
     }
+    return
   }
-  if (b.id === 'scan' || a.scan) await act({ type: 'scan', source: a.scan || 'all' })
-  if (a.toggle)
-    await act({
-      type: 'toggle',
-      source: a.toggle,
-      enabled: !state.feeds.find((f) => f.source === a.toggle).enabled,
-    })
-  if (a.retry) await act({ type: 'retry', id: +a.retry })
+  if (b.id === 'scan' || a.scan) {
+    const target = a.scan || 'all'
+    await act({ type: 'scan', source: target })
+    schedulePoll()
+    toast(target === 'all' ? '已开始全量巡检' : '已开始采集 ' + target, 'ok')
+    return
+  }
+  if (a.toggle) {
+    const feed = state.feeds.find((f) => f.source === a.toggle)
+    const nextEnabled = !feed.enabled
+    await act({ type: 'toggle', source: a.toggle, enabled: nextEnabled })
+    toast((nextEnabled ? '已启用 ' : '已暂停 ') + (feed.name || a.toggle), 'ok')
+    return
+  }
+  if (a.retry) {
+    await act({ type: 'retry', id: +a.retry })
+    toast('已重新加入通知队列', 'ok')
+    return
+  }
   if (b.id === 'track') {
-    await act({ type: 'track', id: selected })
-    toast('正在核对官方文件')
+    const id = doc?.id
+    if (!id) return
+    await act({ type: 'track', id })
+    toast('正在核对官方文件', 'ok')
+    return
   }
-  if (b.id === 'ai') await act({ type: 'analyze', id: selected })
+  if (b.id === 'ai') {
+    const id = doc?.id
+    if (!id) return
+    await act({ type: 'analyze', id })
+    toast('已加入 AI 分析队列', 'ok')
+    return
+  }
   if (a.cfgMode) {
     if (a.cfgMode === settingsMode) return
     const prevMode = settingsMode
@@ -967,11 +1733,13 @@ document.addEventListener('click', async (e) => {
     try {
       const res = await api('settings/models', readSettingsDraft())
       fetchedModels = res.models || []
-      modelsNote = res.note || (fetchedModels.length ? '已获取 ' + fetchedModels.length + ' 个可用模型，点击即可填入' : '接口未返回模型列表，请手动填写')
+      modelsNote =
+        res.note ||
+        (fetchedModels.length ? '已获取 ' + fetchedModels.length + ' 个可用模型，点击即可填入' : '接口未返回模型列表，请手动填写')
       const dl = $('#cfg-model-datalist')
       if (dl) dl.innerHTML = fetchedModels.map((m) => '<option value="' + esc(m) + '"></option>').join('')
       renderModelChips($('#cfg-model')?.value || '')
-      toast(fetchedModels.length ? '已获取 ' + fetchedModels.length + ' 个模型' : '未返回模型列表')
+      toast(fetchedModels.length ? '已获取 ' + fetchedModels.length + ' 个模型' : '未返回模型列表', 'ok')
     } finally {
       settingsBusy = false
       b.disabled = false
@@ -989,10 +1757,10 @@ document.addEventListener('click', async (e) => {
     try {
       const res = await api('settings/test', readSettingsDraft())
       probeState = { ...res, ok: true }
-      toast('连通性测试通过')
+      toast('连通性测试通过', 'ok')
     } catch (err) {
       probeState = { ok: false, error: err?.message || '连接测试失败' }
-      toast(probeState.error)
+      toast(probeState.error, 'error')
     } finally {
       settingsBusy = false
       b.disabled = false
@@ -1003,6 +1771,7 @@ document.addEventListener('click', async (e) => {
   }
   if (b.id === 'btn-reset-settings') {
     if (settingsBusy) return
+    if (!window.confirm('确认恢复环境变量默认设置？已保存的自定义 API 地址、模型和密钥将被清除。')) return
     settingsBusy = true
     b.disabled = true
     try {
@@ -1014,7 +1783,7 @@ document.addEventListener('click', async (e) => {
       probeState = null
       fetchedModels = []
       modelsNote = ''
-      toast('已恢复环境变量默认设置')
+      toast('已恢复环境变量默认设置', 'ok')
       renderSettings(true)
       await refresh()
     } finally {
@@ -1024,18 +1793,19 @@ document.addEventListener('click', async (e) => {
     return
   }
   if (b.id === 'save') {
-    const id = selected
+    const id = doc?.id
+    if (!id) return
     await act({ type: 'review', id, enabled: $('#reviewed').checked, memo: $('#memo').value })
-    if (selected === id) await choose(id, true)
-    toast('复核记录已保存')
+    reviewDirty = false
+    reviewDraft = null
+    if (doc?.id === id) await choose(id, true)
+    toast('复核记录已保存', 'ok')
   }
 })
 document.addEventListener('change', (e) => {
   if (e.target.id === 'version') choose(+e.target.value, true)
 })
-window.addEventListener('unhandledrejection', (e) => toast(e.reason?.message || '请求失败'))
+window.addEventListener('unhandledrejection', (e) => toast(e.reason?.message || '请求失败', 'error'))
 $('nav button').classList.add('active')
 await refresh()
-setInterval(() => {
-  if (!document.hidden) refresh()
-}, 6500)
+schedulePoll()

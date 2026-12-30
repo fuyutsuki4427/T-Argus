@@ -88,6 +88,7 @@ function state() {
     ),
     busy: runner.busy,
     interval: runner.interval,
+    patrol: runner.patrolStatus(),
     ai: stats(store),
     settings: publicAiSettings(store, relayHeartbeat()),
     webhook: !!process.env.WEBHOOK_URL,
@@ -150,6 +151,8 @@ async function handle(req, res) {
         String(relayOnline(store)) +
         '-' +
         String(relayHeartbeat()) +
+        '-' +
+        runner.version +
         '"'
       res.setHeader('ETag', tag)
       if (req.headers['if-none-match'] === tag) {
@@ -254,7 +257,15 @@ async function handle(req, res) {
         return send(404, '未知来源')
     } else if (type === 'scan' && (source === 'all' || Object.hasOwn(sources, source))) {
       if (runner.busy) return send(409, '已有采集任务执行中')
-      background(runner.tick(source))
+      if (source === 'all') {
+        const hasEnabled = all('SELECT source FROM feed WHERE enabled=1').some((f) =>
+          Object.hasOwn(sources, f.source),
+        )
+        if (!hasEnabled) return send(400, '当前没有已启用的信息源，请先启用后再巡检')
+      } else if (!one('SELECT enabled FROM feed WHERE source=?', source)?.enabled) {
+        return send(400, '该信息源已暂停，请先启用后再采集')
+      }
+      background(runner.tick(source, source === 'all' ? 'manual' : 'single'))
     } else if (type === 'toggle' && Object.hasOwn(sources, source) && typeof enabled === 'boolean') {
       exec('UPDATE feed SET enabled=? WHERE source=?', Number(enabled), source)
     } else if (Number.isSafeInteger(id) && one('SELECT id FROM version WHERE id=?', id)) {

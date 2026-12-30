@@ -106,8 +106,15 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   assert.deepEqual(await (await fetch(url + 'health', { headers })).json(), { ok: true })
   assert.equal((await fetch(url + 'evidence-raw/1')).status, 401)
   const first = await fetch(url + 'state', { headers })
+  const firstBody = await first.json()
+  assert.ok(firstBody.patrol)
+  assert.equal(firstBody.patrol.active, null)
+  assert.equal(firstBody.patrol.schedule.enabledCount, 0)
+  assert.equal(firstBody.patrol.schedule.nextRunAt, null)
   const cached = { ...headers, 'If-None-Match': first.headers.get('etag') }
   assert.equal((await fetch(url + 'state', { headers: cached })).status, 304)
+  assert.equal((await post({ type: 'scan', source: 'all' })).status, 400)
+  assert.equal((await post({ type: 'scan', source: 'EU' })).status, 400)
   assert.equal(
     (await post({ type: 'decide', host: 'arbitrary.example.org', decision: 'follow' })).status,
     404,

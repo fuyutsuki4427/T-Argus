@@ -37,9 +37,15 @@ export function openStore(dir) {
       id INTEGER PRIMARY KEY,created TEXT,vid INTEGER,tokens INTEGER DEFAULT 0,input INTEGER,output INTEGER);
     CREATE TABLE IF NOT EXISTS setting(
       key TEXT PRIMARY KEY,value TEXT NOT NULL,updated TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS patrol(
+      id INTEGER PRIMARY KEY,trigger TEXT NOT NULL,target TEXT NOT NULL,started TEXT NOT NULL,
+      ended TEXT,status TEXT NOT NULL DEFAULT 'running',total INTEGER DEFAULT 0,completed INTEGER DEFAULT 0,
+      added INTEGER DEFAULT 0,changed INTEGER DEFAULT 0,enriched INTEGER DEFAULT 0,baseline INTEGER DEFAULT 0,
+      succeeded INTEGER DEFAULT 0,failed INTEGER DEFAULT 0,skipped INTEGER DEFAULT 0,summary TEXT DEFAULT '{}');
     UPDATE run SET ended=datetime('now'),error='进程中断' WHERE ended IS NULL;
     UPDATE feed SET status='运行中断',due=0 WHERE status='采集中';
     UPDATE job SET status='等待' WHERE status='处理中';
+    UPDATE patrol SET ended=datetime('now'),status='interrupted' WHERE ended IS NULL;
   `)
   db.exec(schema)
   db.exec(trackingSchema)
