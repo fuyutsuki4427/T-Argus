@@ -1,3 +1,8 @@
+import { renderAuthShell } from './auth-ui.js'
+import { renderHomeView, renderDeadlinesView } from './home-ui.js'
+import { createHistoryController } from './history-ui.js'
+import { renderAdminUsersView, renderProfileView } from './admin-ui.js'
+
 const $ = (s) => document.querySelector(s)
 const esc = (v) =>
   String(v ?? '')
@@ -86,7 +91,18 @@ const setDismissedPatrolId = (id) => {
     localStorage.setItem(DISMISSED_KEY, String(id || 0))
   } catch {}
 }
-let page = 'docs',
+let page = 'home',
+  authMeta = null,
+  currentUser = null,
+  isAdmin = false,
+  workspace = null,
+  adminUsersData = null,
+  uiState = {
+    homeTab: 'unread',
+    homeShowAllOther: false,
+    deadlineFilter: 'all',
+    deadlineSource: '',
+  },
   state,
   doc,
   attachment,
@@ -113,6 +129,8 @@ let page = 'docs',
   wasPatrolActive = false,
   lastPatrolNoticeId = 0,
   feedsFilter = 'all'
+const ADMIN_PAGES = new Set(['users', 'feeds', 'explore', 'log', 'settings'])
+const HOME_PAGES = new Set(['home', 'deadlines'])
 const DEFAULT_SORT = { docs: 'date_desc', intel: 'score_desc' }
 const SORT_OPTIONS = {
   docs: {
@@ -422,6 +440,9 @@ function renderPatrolBar() {
   const bar = $('#patrol-bar')
   const health = $('#health')
   if (!state || !bar) return
+  const showPatrol = isAdmin && ['feeds', 'explore', 'log', 'settings'].includes(page)
+  bar.hidden = !showPatrol
+  if (!showPatrol) return
   const patrol = state.patrol || {}
   const active = patrol.active
   const last = patrol.last
@@ -573,21 +594,19 @@ function renderPatrolBar() {
     <div class="patrol-actions">${headActions}</div>
   </div>${bodyHtml}`
 }
-let stateTag
-async function api(path, data) {
-  const res = await fetch(
-    '/api/' + path,
-    data
-      ? {
-          method: 'POST',
-          body: JSON.stringify(data),
-          headers: { 'Content-Type': 'application/json', 'X-Argus': '1' },
-        }
-      : path === 'state' && stateTag
-        ? { headers: { 'If-None-Match': stateTag } }
-        : {},
-  )
-  if (res.status === 304) return state
+let stateTag, workspaceTag, pendingHistoryOpts = null
+async function api(path, data, opts = {}) {
+  const headers = data
+    ? { 'Content-Type': 'application/json', 'X-Argus': '1' }
+    : opts.etag
+      ? { 'If-None-Match': opts.etag }
+      : {}
+  const res = await fetch('/api/' + path, data ? { method: 'POST', body: JSON.stringify(data), headers } : { headers })
+  if (res.status === 304) return opts.returnMeta ? { data: opts.fallback, etag: opts.etag, notModified: true } : opts.fallback
+  if (res.status === 401 && !opts.allowUnauthorized && !path.startsWith('auth/')) {
+    handleAuthExpired(true, true)
+    throw Error('登录状态已失效，请重新登录')
+  }
   if (!res.ok) {
     const text = await res.text()
     let msg = text
@@ -598,9 +617,17 @@ async function api(path, data) {
     throw Error(msg || '服务异常')
   }
   const body = await res.json()
-  if (path === 'state') stateTag = res.headers.get('etag')
-  return body
+  return opts.returnMeta ? { data: body, etag: res.headers.get('etag'), notModified: false } : body
 }
+const historyCtrl = createHistoryController({
+  api,
+  esc,
+  date,
+  relPast,
+  badge,
+  toast,
+  onOpenVersion: (vid) => openRegulation(vid, 'diff'),
+})
 async function act(data) {
   await api('action', data)
   await refresh()
@@ -666,6 +693,7 @@ function syncQuickChips() {
       ]
     : [
         ['', '全部'],
+        ['watched', '我追踪的'],
         ['todo', '待复核'],
         ['due', '60天待办'],
         ['revised', '附件修订'],
@@ -706,6 +734,7 @@ function setMobileDetail(open, pushHistory = false) {
   }
 }
 function controls(restore = true) {
+  if (!state?.feeds || !state?.docs) return
   const intel = intelPage()
   const vs = viewState[page]
   const sources = [
@@ -727,6 +756,7 @@ function controls(restore = true) {
       }
     : {
         '': '全部记录',
+        watched: '我追踪的法规',
         draft: 'ISO 项目阶段 10–59',
         due: '60 天内有待办节点',
         revised: '附件或引用有修订',
@@ -768,6 +798,7 @@ function controls(restore = true) {
   renderActiveFilters()
 }
 function baseFilteredDocs(ignoreDomain = false) {
+  if (!state?.docs) return []
   const q = $('#query').value.trim().toLowerCase(),
     src = $('#source').value,
     scope = $('#scope').value,
@@ -781,6 +812,7 @@ function baseFilteredDocs(ignoreDomain = false) {
         d.category === scope ||
         {
           all: true,
+          watched: d.watched,
           high: priority(d),
           draft: /^标准目录 · [1-5]\d\./.test(d.kind),
           due: ['紧急', '优先'].includes(d.priority),
@@ -903,7 +935,7 @@ function list() {
         const dt = docDateDisplay(d, sortMode)
         return `
     <button class="entry ${d.id === selected ? 'active' : ''}" data-id="${d.id}">
-    <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + esc(d.kind)} <time title="${esc(dt.title)}">${esc(dt.text)}</time></div>
+    <div class="row">${d.cluster ? badge(d.score + ' 分', priority(d) ? 'ok' : '') + ' ' + esc(d.category) : badge(d.source, 'blue') + ' ' + (d.watched ? '<span class="watched-chip mini">★ 已追踪</span> ' : '') + esc(d.kind)} <time title="${esc(dt.title)}">${esc(dt.text)}</time></div>
     <strong>${esc(name(d))}</strong>
     <div class="row"><code>${esc(d.ref)}</code><span>${d.reviewed ? '已复核' : pending(d) ? '● ' + esc(d.event) : d.cluster ? esc(d.kind) : d.fileCount ? d.fileCount + ' 份文件' : d.ext === 'json' ? '元数据' : d.prev ? '可对比' : '建档'}</span></div>
     ${domainBadgesHtml(d)}
@@ -936,7 +968,7 @@ function filter() {
     list()
   }
 }
-async function choose(id, keep = false) {
+async function choose(id, keep = false, initialTab = null) {
   const sameDoc = doc?.id === id
   if (!sameDoc) {
     reviewDirty = false
@@ -956,7 +988,8 @@ async function choose(id, keep = false) {
   const next = await api('version/' + id)
   if (seq !== request) return
   doc = next
-  if (!keep) tab = doc.prev ? 'diff' : 'impact'
+  if (initialTab) tab = initialTab
+  else if (!keep) tab = doc.prev ? 'diff' : 'impact'
   if (attachment?.vid !== id || !keep) attachment = null
   render(keep)
   if (!keep) $('#detail').scrollTop = 0
@@ -1004,7 +1037,7 @@ function fileLinks(d) {
   return `<div class="tracking"><details>
     <summary>官方文件 ${d.files.length}/${t.targets.length} · ${esc(t.status)}</summary>
     ${links.join('')}
-    <div class="row">上次检查　${date(t.checked)} <button id="track" ${t.status === '处理中' ? 'disabled' : ''}>更新官方文件</button></div>
+    <div class="row">上次检查　${date(t.checked)}${isAdmin ? ` <button id="track" ${t.status === '处理中' ? 'disabled' : ''}>更新官方文件</button>` : ''}</div>
     </details>${t.note ? '<p class="error">' + esc(t.note) + ' · 将自动重试</p>' : ''}</div>`
 }
 function analysisText(d, ai) {
@@ -1022,7 +1055,7 @@ function analysisText(d, ai) {
   return (
     (stale || legacy
       ? '<p class="warn">报告生成后证据或分析模板已更新。' +
-        (state.ai.model ? '点击「分析本版」可重新核对。' : '请结合最新官方文件复核。') +
+        (isAdmin && state?.ai?.model ? '点击「分析本版」可重新核对。' : '请结合最新官方文件复核。') +
         '</p>'
       : '') +
     Object.entries(fields)
@@ -1074,7 +1107,16 @@ function render(preserveState = false) {
   }
   const filesOpen = $('.tracking details')?.open
   const datesOpen = $('.timeline details')?.open
-  const tabs = { diff: '版本对比', impact: '技术影响', original: '原文证据', review: '人工复核' }
+  const tabs = d.intel
+    ? { impact: '情报解读', original: '原文证据', review: '个人复核' }
+    : {
+        diff: '版本对比',
+        history: '历史变动' + (d.historyCount > 1 ? ' (' + d.historyCount + ')' : ''),
+        impact: '合规影响',
+        original: '原文证据',
+        review: '个人复核',
+      }
+  if (!Object.hasOwn(tabs, tab)) tab = d.intel ? 'impact' : d.prev ? 'diff' : 'impact'
   const docs = visible()
   const curIdx = docs.findIndex((x) => x.id === d.id)
   const prevId = curIdx > 0 ? docs[curIdx - 1].id : ''
@@ -1087,13 +1129,16 @@ function render(preserveState = false) {
       <button type="button" data-mobile-nav="${nextId}" ${nextId ? '' : 'disabled'}>下一条</button>
     </div>
   </div>`
+  const watchBtn = !d.intel
+    ? `<button type="button" class="detail-watch-btn ${d.watched ? 'is-watched' : ''}" data-detail-watch="1">${d.watched ? '★ 已追踪此法规' : '☆ 追踪此法规'}</button>`
+    : ''
   $('#detail').innerHTML = `
     ${mobileBar}
     <div class="row">${badge(d.kind, 'blue')} ${badge(d.reviewed ? '已复核' : d.event, d.reviewed ? 'ok' : '')} ${domainBadgesHtml(d, true)}<time>${esc(d.source)}　${esc(d.ref)}</time></div>
     <h2>${esc(name(d))}</h2>
     ${name(d) !== d.title ? '<p class="subtitle">' + esc(d.title) + '</p>' : ''}
-    <div class="actions">${link(d.url, d.intel ? '查看来源' : '官方来源')}${d.notificationLink ? link(d.notificationLink, 'WTO 通报原件') : ''}<a href="/api/raw/${d.id}">下载快照 ↓</a>${
-      canTranslateTitle(d)
+    <div class="actions">${watchBtn}${link(d.url, d.intel ? '查看来源' : '官方来源')}${d.notificationLink ? link(d.notificationLink, 'WTO 通报原件') : ''}<a href="/api/raw/${d.id}">下载快照 ↓</a>${
+      isAdmin && canTranslateTitle(d)
         ? `<button type="button" id="translate-title" ${!state?.ai?.model || state?.ai?.relayOnline === false ? 'disabled title="' + (!state?.ai?.model ? '请先在系统设置中配置可用 AI 模型' : '本机 Magpie 中继当前离线') + '"' : ''}>${d.titleZh ? '重译标题' : '翻译标题'}</button>`
         : ''
     }
@@ -1109,6 +1154,12 @@ function render(preserveState = false) {
       .join('')}</div>
     <div id="panel"></div>`
   const panel = $('#panel')
+  if (tab === 'history') {
+    const hOpts = pendingHistoryOpts || {}
+    pendingHistoryOpts = null
+    historyCtrl.load(panel, d, hOpts)
+    return
+  }
   if (tab === 'diff') {
     if (!d.prev) {
       panel.innerHTML = '<p>首次收录，尚无上一版可对比。</p>'
@@ -1162,11 +1213,15 @@ function render(preserveState = false) {
     <small>仅作线索 · 不能据此判断合规或量产性能</small></div>
     ${d.intel.peers.length ? '<h3>相似报道 · 可能为转载</h3>' + d.intel.peers.map(linked).join('') : ''}`
         : '') +
-      `<div class="row"><b>AI 分析</b>${badge(job?.status || (ai ? '历史报告' : '未分析'))}<button class="primary" id="ai" ${d.localOnly || !state.ai.model || ['等待', '处理中'].includes(job?.status) ? 'disabled' : ''}>分析本版</button></div>
-    <p>${!state.ai.model ? '未配置可用 AI 模型，可前往 <button data-page="settings">系统设置</button> 配置。' : esc(job?.detail)}</p>
-    ${state.ai.relayOnline === false ? '<p>Magpie 离线。任务将在电脑恢复连接后自动执行。</p>' : ''}
-    ${state.ai.model && state.ai.autoAnalyze === false ? '<p>当前已关闭新法规自动分析，点击「分析本版」可手动触发。</p>' : ''}
-    ${ai ? '<p>' + esc(d.report.model) + ' · ' + date(d.report.created) + '</p>' + analysisText(d, ai) : ''}
+      `${
+        isAdmin
+          ? `<div class="row"><b>AI 分析</b>${badge(job?.status || (ai ? '历史报告' : '未分析'))}<button class="primary" id="ai" ${d.localOnly || !state?.ai?.model || ['等待', '处理中'].includes(job?.status) ? 'disabled' : ''}>分析本版</button></div>
+    <p>${!state?.ai?.model ? '未配置可用 AI 模型，可前往 <button data-page="settings">系统设置</button> 配置。' : esc(job?.detail)}</p>
+    ${state?.ai?.relayOnline === false ? '<p>Magpie 离线。任务将在电脑恢复连接后自动执行。</p>' : ''}
+    ${state?.ai?.model && state?.ai?.autoAnalyze === false ? '<p>当前已关闭新法规自动分析，点击「分析本版」可手动触发。</p>' : ''}`
+          : `<div class="row"><b>AI 解读报告</b>${badge(ai ? '已生成' : job?.status === '处理中' ? '生成中' : '暂未生成', ai ? 'ok' : '')}</div>`
+      }
+    ${ai ? '<p>' + esc(d.report.model) + ' · ' + date(d.report.created) + '</p>' + analysisText(d, ai) : !isAdmin ? '<p class="muted-note">该版本暂未生成 AI 解读报告，可直接查看「版本对比」「历史变动」与「原文证据」。</p>' : ''}
     <h3>${d.intel ? '研发核查建议' : '关键词核查建议'} · ${!d.intel && d.changes?.length ? '差异行' : '当前文本'}</h3>
     ${d.hints.map((h) => '<button class="cite" data-line="' + h.n + '" data-old="' + Number(h.type === '-') + '"><b>' + esc(h.name) + '</b>　' + esc(h.action) + '　' + (h.type === '-' ? '前版' : '本版') + ' L' + h.n + ' ↗</button>').join('') || '<p>未命中预设关键词，请人工判断。</p>'}`
   }
@@ -1309,7 +1364,43 @@ function trends() {
     )
     .join('')
 }
+function renderHomeOrDeadlines() {
+  const box = $('#home-view')
+  if (!box || !workspace) return
+  if (page === 'home') renderHomeView(box, workspace, uiState, { relPast })
+  else if (page === 'deadlines') renderDeadlinesView(box, workspace, uiState)
+}
+async function loadAdminUsers(force = false) {
+  if (!isAdmin) return
+  if (!force && adminUsersData) return
+  adminUsersData = await api('admin/users')
+}
 function other(force = false) {
+  if (page === 'profile') {
+    otherFingerprint = ''
+    if (currentUser) {
+      renderProfileView($('#other'), {
+        user: workspace?.user || currentUser,
+        roles: workspace?.roles || authMeta?.roles || [],
+        localDevBypass: !!authMeta?.localDevBypass,
+      })
+    }
+    return
+  }
+  if (page === 'users') {
+    otherFingerprint = ''
+    if (!isAdmin) return
+    if (!adminUsersData) {
+      $('#other').innerHTML = '<p class="muted-note">正在加载注册成员信息…</p>'
+      loadAdminUsers(true).then(() => {
+        if (page === 'users') renderAdminUsersView($('#other'), adminUsersData, { currentUser, date, relPast })
+      })
+      return
+    }
+    renderAdminUsersView($('#other'), adminUsersData, { currentUser, date, relPast })
+    return
+  }
+  if (!isAdmin) return
   const { feeds, runs, jobs, ai, patrol } = state
   if (page === 'settings') {
     otherFingerprint = ''
@@ -1324,7 +1415,7 @@ function other(force = false) {
         ? state.explore
         : page === 'feeds'
           ? { feeds, busy: state.busy, feedsFilter }
-          : { runs, jobs, aiCalls: ai.calls, aiTokens: ai.tokens, recent: patrol?.recent, webhook: state.webhook },
+          : { runs, jobs, aiCalls: ai?.calls, aiTokens: ai?.tokens, recent: patrol?.recent, webhook: state.webhook },
     )
   if (!force && fp === otherFingerprint) return
   otherFingerprint = fp
@@ -1741,72 +1832,183 @@ function renderSettings(force = false) {
 }
 function renderSummary() {
   const box = $('#summary')
-  if (!state || !box) return
-  box.hidden = page === 'settings'
-  if (box.hidden) return
-  const { feeds, docs } = state
-  const enabled = feeds.filter((f) => f.enabled)
-  const failed = enabled.filter((f) => f.status === '采集异常')
-  const regs = docs.filter((d) => !d.cluster)
-  const stories = latestStories(docs.filter((d) => d.cluster))
-  const regHarv = regs.filter((d) => matchesDomain(d, 'harvester')).length
-  const intelHarv = stories.filter((d) => matchesDomain(d, 'harvester')).length
-  const regImpl = regs.filter((d) => matchesDomain(d, 'implement')).length
-  const intelImpl = stories.filter((d) => matchesDomain(d, 'implement')).length
-  const curScope = desk() ? $('#scope')?.value || '' : ''
-  const curDom = desk() ? viewState[page].domain || '' : ''
-  const targetPage = desk() ? page : 'docs'
-  const tiles = [
-    {
-      title: '法规与标准',
-      sub: '待复核 ' + regs.filter(pending).length,
-      value: regs.length,
-      attrs: 'data-page="docs" data-filter="" data-reset-domain="1"',
-      active: page === 'docs' && !curScope && !curDom,
-    },
-    {
-      title: '行业情报',
-      sub: '高分 ≥65 · ' + stories.filter(priority).length,
-      value: stories.length,
-      attrs: 'data-page="intel" data-filter="" data-reset-domain="1"',
-      active: page === 'intel' && !curScope && !curDom,
-    },
-    {
-      title: '收获机追踪',
-      sub: `法规 ${regHarv} · 情报 ${intelHarv}`,
-      value: page === 'intel' ? intelHarv : regHarv,
-      attrs: `data-summary-domain="harvester" data-target-page="${targetPage}"`,
-      active: desk() && curDom === 'harvester',
-    },
-    {
-      title: '农机具追踪',
-      sub: `法规 ${regImpl} · 情报 ${intelImpl}`,
-      value: page === 'intel' ? intelImpl : regImpl,
-      attrs: `data-summary-domain="implement" data-target-page="${targetPage}"`,
-      active: desk() && curDom === 'implement',
-    },
-    {
-      title: '信息源状态',
-      sub: failed.length ? '存在采集异常' : '全部运行正常',
-      value: failed.length + ' / ' + enabled.length,
-      attrs: 'data-page="feeds" data-filter=""',
-      active: page === 'feeds',
-      alert: !!failed.length,
-    },
-  ]
-  box.innerHTML = tiles
-    .map((t) => {
-      const cls = [t.alert ? 'alert' : '', t.active ? 'active-tile' : ''].filter(Boolean).join(' ')
-      return `<button class="${cls}" ${t.attrs}><span class="tile-label"><span>${t.title}</span><span class="tile-sub">${t.sub}</span></span><strong>${t.value}</strong></button>`
-    })
-    .join('')
+  if (box) box.hidden = true
+}
+function closeUserMenu() {
+  const dd = $('#user-dropdown')
+  const btn = $('#user-menu-btn')
+  if (dd) dd.hidden = true
+  if (btn) btn.setAttribute('aria-expanded', 'false')
+}
+function syncHeaderUser() {
+  const u = workspace?.user || currentUser
+  if (!u) return
+  const roles = workspace?.roles || authMeta?.roles || []
+  const roleObj = roles.find((r) => r.id === u.focusRole)
+  const initials = (u.realName || u.username || 'U').trim().slice(0, 1).toUpperCase()
+  if ($('#user-avatar')) $('#user-avatar').textContent = initials
+  if ($('#user-display-name')) $('#user-display-name').textContent = u.realName || u.username
+  if ($('#dd-realname')) $('#dd-realname').textContent = u.realName || u.username
+  if ($('#dd-meta')) {
+    $('#dd-meta').textContent = [
+      '@' + u.username,
+      u.department,
+      u.systemRole === 'admin' ? '管理员' : roleObj?.label || '合规认证',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }
+  if ($('#role-pill')) $('#role-pill').textContent = roleObj?.label || '合规认证'
+  if ($('#admin-menu-section')) $('#admin-menu-section').hidden = !isAdmin
+}
+function syncNavBadges() {
+  const unread = workspace?.unreadCount || 0
+  const ub = $('#nav-unread-badge')
+  if (ub) {
+    ub.hidden = unread <= 0
+    ub.textContent = unread > 99 ? '99+' : String(unread)
+  }
+  const urgent = (workspace?.deadlines || []).filter((d) => d.daysLeft <= 14).length
+  const db = $('#nav-urgent-badge')
+  if (db) {
+    db.hidden = urgent <= 0
+    db.textContent = urgent > 99 ? '99+' : String(urgent)
+  }
+}
+function syncPageVisibility() {
+  const isHome = HOME_PAGES.has(page)
+  const isDesk = desk()
+  const isAdminOps = ['feeds', 'explore', 'log', 'settings'].includes(page)
+  document.querySelectorAll('nav button').forEach((v) => {
+    const active = v.dataset.page === page
+    v.classList.toggle('active', active)
+    if (active && isMobile()) v.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' })
+  })
+  $('#home-view').hidden = !isHome
+  $('#desk').hidden = !isDesk
+  $('#other').hidden = isHome || isDesk
+  $('#page-intro').hidden = isHome || page === 'users' || page === 'profile'
+  if (!$('#page-intro').hidden) {
+    const titlesMap = {
+      docs: '法规库 · 全量检索与追踪',
+      intel: '海外农机行业情报',
+      explore: '来源发现',
+      feeds: '信息源管理',
+      log: '运行记录',
+      settings: 'AI 系统设置',
+    }
+    const eyesMap = {
+      docs: 'REGULATION LIBRARY · SEARCH · WATCH · COMPARE',
+      intel: 'INDUSTRY INTELLIGENCE · POLICY · COMPETITORS',
+      explore: 'ADMINISTRATION · DISCOVERY',
+      feeds: 'ADMINISTRATION · DATA SOURCES',
+      log: 'ADMINISTRATION · PATROL & JOBS',
+      settings: 'ADMINISTRATION · AI MODEL CONFIG',
+    }
+    $('#heading').textContent = titlesMap[page] || 'T-Argus'
+    if ($('#page-eyebrow')) $('#page-eyebrow').textContent = eyesMap[page] || ''
+    if ($('#scan-inline')) $('#scan-inline').hidden = !(isAdmin && isAdminOps)
+  }
+  renderPatrolBar()
+  renderDomainBar()
+}
+async function navigate(nextPage, opts = {}) {
+  closeUserMenu()
+  if (ADMIN_PAGES.has(nextPage) && !isAdmin) {
+    toast('仅管理员可访问后台管理页面', 'info')
+    nextPage = 'home'
+  }
+  saveViewState()
+  page = nextPage
+  if (page === 'settings') {
+    settingsDirty = false
+    settingsMode = state?.settings?.mode || ''
+  }
+  syncPageVisibility()
+  if (HOME_PAGES.has(page)) {
+    setMobileDetail(false, false)
+    renderHomeOrDeadlines()
+    window.scrollTo({ top: 0, behavior: 'instant' })
+    return
+  }
+  if (desk()) {
+    if (opts.resetDomain) viewState[page].domain = ''
+    controls(!opts.jump && opts.filter === undefined && !opts.theme)
+    if (opts.theme) {
+      viewState[page].domain = ''
+      $('#query').value = opts.theme
+      $('#source').value = ''
+      $('#scope').value = ''
+      syncClearBtn()
+      syncQuickChips()
+      renderDomainBar()
+      renderActiveFilters()
+    }
+    if (opts.filter !== undefined) {
+      $('#scope').value = opts.filter
+      $('#query').value = $('#source').value = ''
+      handleScopeAutoSort()
+      syncClearBtn()
+      syncQuickChips()
+      syncSortFlip()
+      renderDomainBar()
+      renderActiveFilters()
+    }
+    if (opts.jump) {
+      viewState[page].domain = ''
+      $('#query').value = ''
+      $('#source').value = ''
+      $('#scope').value = intelPage() ? 'all' : ''
+      syncClearBtn()
+      syncQuickChips()
+      syncSortFlip()
+      renderDomainBar()
+      renderActiveFilters()
+      pendingHistoryOpts = opts.historyOpts || null
+      await choose(+opts.jump, false, opts.initialTab || null)
+      if (isMobile()) {
+        setMobileDetail(true, true)
+      } else {
+        $('#list .active')?.scrollIntoView({ block: 'nearest' })
+        $('#detail').scrollIntoView({ block: 'nearest' })
+      }
+      return
+    }
+    setMobileDetail(false, false)
+    const savedId = viewState[page].selected
+    const docs = visible()
+    const targetId = docs.some((d) => d.id === savedId) ? savedId : docs[0]?.id
+    const sameShown = targetId && doc?.id === targetId
+    selected = targetId
+    viewState[page].selected = targetId
+    saveViewState()
+    list()
+    if (!isMobile()) {
+      if (targetId) await choose(targetId, !!sameShown)
+      else {
+        doc = null
+        $('#detail').innerHTML = '<div class="empty-state"><p>暂无匹配记录</p></div>'
+      }
+    }
+    $('#list').scrollTop = viewState[page].scroll || 0
+    return
+  }
+  setMobileDetail(false, false)
+  if (page === 'users') await loadAdminUsers(true)
+  other(true)
+}
+async function openRegulation(vid, initialTab = null, historyOpts = null) {
+  const targetDoc = state?.docs?.find((d) => d.id === +vid)
+  const targetPage = targetDoc?.cluster ? 'intel' : 'docs'
+  await navigate(targetPage, { jump: +vid, initialTab, historyOpts })
 }
 function schedulePoll() {
   clearTimeout(pollTimer)
+  if (!currentUser) return
   const active = !!(state?.patrol?.active || state?.busy || state?.translation?.running)
-  const delay = active ? 1500 : 6500
+  const delay = active ? 2000 : 8000
   pollTimer = setTimeout(async () => {
-    if (!document.hidden) {
+    if (!document.hidden && currentUser) {
       try {
         await refresh()
       } catch {}
@@ -1816,6 +2018,7 @@ function schedulePoll() {
 }
 function syncClockTicker() {
   clearInterval(clockTimer)
+  if (!currentUser) return
   const active = !!state?.patrol?.active
   clockTimer = setInterval(() => {
     if (document.hidden || !state) return
@@ -1827,34 +2030,83 @@ function syncClockTicker() {
     }
   }, active ? 1000 : 30000)
 }
-async function refresh() {
-  const next = await api('state')
-  if (state === next || JSON.stringify(state) === JSON.stringify(next)) return
+async function refresh(forceWorkspace = false) {
+  if (!currentUser) return
+  if (forceWorkspace) {
+    workspaceTag = null
+    stateTag = null
+  }
+  const [wsRes, stRes] = await Promise.all([
+    api('workspace', null, { etag: workspaceTag, fallback: workspace, returnMeta: true }),
+    api('state', null, { etag: stateTag, fallback: state, returnMeta: true }),
+  ])
+  if (!currentUser) return
+  workspaceTag = wsRes.etag
+  stateTag = stRes.etag
+  const nextWs = wsRes.data
+  const next = stRes.data
+  const wsChanged = nextWs !== workspace && JSON.stringify(nextWs) !== JSON.stringify(workspace)
+  const stateChanged = next !== state && JSON.stringify(next) !== JSON.stringify(state)
+  if (!wsChanged && !stateChanged) return
+
+  const prevUserId = currentUser?.id
+  const nextUser = nextWs?.user || next?.user || currentUser
+  const userSwitched = Boolean(prevUserId && nextUser?.id && prevUserId !== nextUser.id)
+  if (userSwitched) {
+    doc = null
+    selected = undefined
+    reviewDirty = false
+    reviewDraft = null
+    settingsDirty = false
+    adminUsersData = null
+    pendingHistoryOpts = null
+    historyCtrl.reset()
+    if ($('#detail')) $('#detail').innerHTML = ''
+    if ($('#other')) $('#other').innerHTML = ''
+  }
+
   const prevTranslated = state?.translation?.translated
   const changed =
-    JSON.stringify(next.jobs) !== JSON.stringify(state?.jobs) || next.ai.relayOnline !== state?.ai.relayOnline
+    isAdmin &&
+    (JSON.stringify(next.jobs) !== JSON.stringify(state?.jobs) || next.ai?.relayOnline !== state?.ai?.relayOnline)
   const translationsChanged = prevTranslated !== undefined && next.translation?.translated !== prevTranslated
-  const previous = state?.docs.find((d) => d.id === selected)
-  const updated = next.docs.find((d) => d.id === selected)
+  const previous = state?.docs?.find((d) => d.id === selected)
+  const updated = next.docs?.find((d) => d.id === selected)
   const tracked =
     updated &&
     (previous?.day !== updated.day ||
       previous?.checked !== updated.checked ||
-      previous?.trackingStatus !== updated.trackingStatus)
+      previous?.trackingStatus !== updated.trackingStatus ||
+      previous?.watched !== updated.watched ||
+      previous?.reviewed !== updated.reviewed ||
+      previous?.memo !== updated.memo)
   const metaChanged =
     updated &&
     (previous?.bases !== updated.bases ||
       previous?.titleZh !== updated.titleZh ||
+      previous?.watched !== updated.watched ||
+      previous?.reviewed !== updated.reviewed ||
+      previous?.memo !== updated.memo ||
       JSON.stringify(previous?.domains || []) !== JSON.stringify(updated.domains || []))
-  const first = !state
+  const first = !state || userSwitched
   const nextActive = !!next.patrol?.active
   const nextLast = next.patrol?.last
+
+  workspace = nextWs
   state = next
+  currentUser = nextUser
+  isAdmin = !!next.isAdmin
+  if (userSwitched && ADMIN_PAGES.has(page) && !isAdmin) page = 'home'
+
+  syncHeaderUser()
+  syncNavBadges()
+
   if (first) {
     lastPatrolNoticeId = nextLast?.id || 0
-    controls(false)
+    if (desk()) controls(false)
+    syncPageVisibility()
   }
-  if (wasPatrolActive && !nextActive && nextLast && nextLast.id !== lastPatrolNoticeId) {
+  if (isAdmin && wasPatrolActive && !nextActive && nextLast && nextLast.id !== lastPatrolNoticeId) {
     lastPatrolNoticeId = nextLast.id
     patrolFindingsOpen = true
     patrolShowAll = false
@@ -1868,41 +2120,57 @@ async function refresh() {
             ? '巡检结束：相关来源均已跳过，未执行实际抓取'
             : '巡检完成：暂无新增法规或情报变更'
     toast(msg, t.failed > 0 ? 'error' : nextLast.status === 'skipped' ? 'info' : 'ok')
-  } else if (!first && nextLast && nextLast.id > lastPatrolNoticeId && !nextActive) {
+  } else if (isAdmin && !first && nextLast && nextLast.id > lastPatrolNoticeId && !nextActive) {
     lastPatrolNoticeId = nextLast.id
     patrolFindingsOpen = true
     patrolShowAll = false
   }
   wasPatrolActive = nextActive
+
   const { busy, ai } = state
   const active = state.patrol?.active
-  $('#scan').disabled = !!(busy || active)
-  $('#scan').textContent = active
+  const scanLabel = active
     ? `巡检中 ${active.completed}/${active.total}…`
     : busy
       ? busy + ' 采集中…'
-      : '↻　立即巡检'
+      : '↻ 立即全量巡检'
+  if ($('#scan')) {
+    $('#scan').disabled = !!(busy || active)
+    $('#scan').textContent = scanLabel
+  }
+  if ($('#scan-inline')) {
+    $('#scan-inline').disabled = !!(busy || active)
+    $('#scan-inline').textContent = scanLabel
+  }
   renderPatrolBar()
-  const relay =
-    ai.relayOnline === undefined
-      ? ai.mode === 'direct' && ai.model
-        ? '独立 API · '
+
+  if (isAdmin && ai) {
+    const relay =
+      ai.relayOnline === undefined
+        ? ai.mode === 'direct' && ai.model
+          ? '独立 API · '
+          : ''
+        : ai.relayOnline
+          ? 'Magpie 在线 · '
+          : 'Magpie 离线 · '
+    const tr = state.translation || {}
+    const trNote = tr.running
+      ? ' · 标题翻译中 ' + fmtNum(tr.translated || 0) + '/' + fmtNum(tr.total || 0)
+      : tr.pending > 0 && ai.model
+        ? ' · 待译标题 ' + fmtNum(tr.pending)
         : ''
-      : ai.relayOnline
-        ? 'Magpie 在线 · '
-        : 'Magpie 离线 · '
-  const tr = state.translation || {}
-  const trNote = tr.running
-    ? ' · 标题翻译中 ' + fmtNum(tr.translated || 0) + '/' + fmtNum(tr.total || 0)
-    : tr.pending > 0 && ai.model
-      ? ' · 待译标题 ' + fmtNum(tr.pending)
-      : ''
-  const limitLabel = ai.limit == null ? '不限' : ai.limit
-  $('#model').textContent = ai.model
-    ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + limitLabel + trNote
-    : 'AI 未配置'
+    const limitLabel = ai.limit == null ? '不限' : ai.limit
+    $('#model').textContent = ai.model
+      ? relay + '模型 ' + ai.model + ' · 今日 ' + ai.calls + '/' + limitLabel + trNote
+      : 'AI 未配置'
+  } else if ($('#model')) {
+    $('#model').textContent = '合规认证工作台'
+  }
+
   renderSummary()
-  if (desk()) {
+  if (HOME_PAGES.has(page)) {
+    renderHomeOrDeadlines()
+  } else if (desk()) {
     filter()
     if ((changed || tracked || metaChanged) && selected && selected === doc?.id) {
       const seq = request
@@ -1918,7 +2186,9 @@ async function refresh() {
     } else if (translationsChanged && selected && selected === doc?.id && tab === 'impact') {
       render(true)
     }
-  } else other()
+  } else {
+    other()
+  }
   syncClockTicker()
 }
 function handleScopeAutoSort() {
@@ -1967,9 +2237,201 @@ window.addEventListener('resize', () => {
   }
 })
 document.addEventListener('click', async (e) => {
+  const openDocTarget = e.target.closest('[data-open-doc]')
+  if (openDocTarget && !e.target.closest('button')) {
+    await openRegulation(+openDocTarget.dataset.openDoc)
+    return
+  }
   const b = e.target.closest('button')
-  if (!b) return
+  if (!b) {
+    if (!e.target.closest('.user-menu-wrap')) closeUserMenu()
+    return
+  }
   const a = b.dataset
+  if (b.id === 'user-menu-btn') {
+    const dd = $('#user-dropdown')
+    if (!dd) return
+    const nextOpen = dd.hidden
+    dd.hidden = !nextOpen
+    b.setAttribute('aria-expanded', String(nextOpen))
+    return
+  }
+  if (!b.closest('.user-menu-wrap')) closeUserMenu()
+  if (b.id === 'btn-logout') {
+    closeUserMenu()
+    try {
+      await api('auth/logout', {})
+    } catch (err) {
+      toast(err?.message || '退出登录失败，请检查网络连接后重试', 'error')
+      return
+    }
+    handleAuthExpired(false, true)
+    toast('已安全退出登录', 'info')
+    return
+  }
+  if (b.id === 'onboard-skip') {
+    await api('profile', { onboardingDone: true })
+    await refresh(true)
+    toast('已跳过引导，随时可在个人偏好中修改关注范围', 'info')
+    return
+  }
+  if (b.id === 'onboard-save') {
+    b.disabled = true
+    try {
+      const domains = [...document.querySelectorAll('input[name="ob-domain"]:checked')].map((i) => i.value)
+      const sources = [...document.querySelectorAll('input[name="ob-source"]:checked')].map((i) => i.value)
+      const items = [...document.querySelectorAll('input[name="ob-watch"]:checked')].map((i) => ({
+        source: i.dataset.source,
+        subjectKey: i.dataset.subject,
+      }))
+      await api('profile', { domains, sources, onboardingDone: true })
+      if (items.length) await api('watchlist', { items })
+      await refresh(true)
+      toast(items.length ? `已保存关注范围并追踪 ${items.length} 项核心法规` : '已保存你的关注偏好', 'ok')
+    } finally {
+      if (b.isConnected) b.disabled = false
+    }
+    return
+  }
+  if (a.homeTab) {
+    uiState.homeTab = a.homeTab
+    renderHomeOrDeadlines()
+    return
+  }
+  if (b.id === 'btn-toggle-more-other') {
+    uiState.homeShowAllOther = !uiState.homeShowAllOther
+    renderHomeOrDeadlines()
+    return
+  }
+  if (a.dlFilter) {
+    uiState.deadlineFilter = a.dlFilter
+    renderHomeOrDeadlines()
+    return
+  }
+  if (a.navPage) {
+    await navigate(a.navPage)
+    return
+  }
+  if (a.openDoc) {
+    await openRegulation(+a.openDoc)
+    return
+  }
+  if (a.openHistory) {
+    const historyOpts =
+      a.openHistorySource && a.openHistoryKey
+        ? { source: a.openHistorySource, subjectKey: a.openHistoryKey }
+        : null
+    await openRegulation(+a.openHistory, 'history', historyOpts)
+    return
+  }
+  if (a.openChange) {
+    const eventKey = a.eventKey
+    if (eventKey) {
+      api('inbox/read', { eventKey, read: true })
+        .then(() => refresh(true))
+        .catch(() => {})
+    }
+    const historyOpts =
+      a.openHistorySource && a.openHistoryKey
+        ? {
+            source: a.openHistorySource,
+            subjectKey: a.openHistoryKey,
+            ...(a.openEvFrom && a.openEvTo
+              ? { autoDiff: { evidenceFrom: a.openEvFrom, evidenceTo: a.openEvTo } }
+              : {}),
+          }
+        : a.openEvFrom && a.openEvTo
+          ? { autoDiff: { evidenceFrom: a.openEvFrom, evidenceTo: a.openEvTo } }
+          : null
+    await openRegulation(+a.openChange, a.openTab || 'diff', historyOpts)
+    return
+  }
+  if (a.toggleRead) {
+    const read = a.readNext !== '0'
+    await api('inbox/read', { eventKey: a.toggleRead, read })
+    await refresh(true)
+    toast(read ? '已标为已读' : '已重新标为未读', 'ok')
+    return
+  }
+  if (b.id === 'btn-mark-all-read') {
+    await api('inbox/read', { all: true })
+    await refresh(true)
+    toast('所有追踪变化已标为已读', 'ok')
+    return
+  }
+  if (a.watchVid) {
+    b.disabled = true
+    try {
+      await api('watchlist', { vid: +a.watchVid })
+      await refresh(true)
+      toast('已加入我的重点追踪清单', 'ok')
+    } finally {
+      if (b.isConnected) b.disabled = false
+    }
+    return
+  }
+  if (a.watchSource && a.watchKey) {
+    b.disabled = true
+    try {
+      await api('watchlist', { source: a.watchSource, subjectKey: a.watchKey })
+      await refresh(true)
+      toast('已加入重点追踪：' + a.watchKey, 'ok')
+    } finally {
+      if (b.isConnected) b.disabled = false
+    }
+    return
+  }
+  if (a.unwatchSource && a.unwatchKey) {
+    await api('watchlist/remove', { source: a.unwatchSource, subjectKey: a.unwatchKey })
+    await refresh(true)
+    toast('已取消追踪：' + a.unwatchKey, 'info')
+    return
+  }
+  if (a.detailWatch && doc) {
+    b.disabled = true
+    try {
+      if (doc.watched) {
+        const res = await api('watchlist/remove', { vid: doc.id })
+        if (res.removed > 0) {
+          const removedKeys = (res.removedSubjects || []).map((s) => s.subjectKey).join('、')
+          toast(removedKeys ? '已取消追踪：' + removedKeys : '已取消追踪此法规', 'info')
+        } else {
+          toast('未找到对应的追踪订阅', 'info')
+        }
+      } else {
+        await api('watchlist', { vid: doc.id })
+        toast('已加入我的重点追踪清单', 'ok')
+      }
+      await refresh(true)
+      if (doc?.id) await choose(doc.id, true)
+    } finally {
+      if (b.isConnected) b.disabled = false
+    }
+    return
+  }
+  if (b.id === 'btn-toggle-registration') {
+    const open = a.regOpen === '1'
+    await api('admin/registration', { registrationOpen: open })
+    await loadAdminUsers(true)
+    other(true)
+    toast(open ? '已开放邀请码自助注册' : '已暂停自助注册', 'ok')
+    return
+  }
+  if (b.id === 'btn-reset-invite') {
+    await api('admin/registration', { resetInviteCode: true })
+    await loadAdminUsers(true)
+    other(true)
+    toast('已恢复默认邀请码（初始环境变量密码）', 'ok')
+    return
+  }
+  if (a.adminToggleUid) {
+    const active = a.adminActive === '1'
+    await api('admin/users', { id: +a.adminToggleUid, active })
+    await loadAdminUsers(true)
+    other(true)
+    toast(active ? '已重新启用该账号' : '已停用该账号并撤销其会话', 'ok')
+    return
+  }
   if (b.id === 'clear-query') {
     $('#query').value = ''
     filter()
@@ -2115,96 +2577,18 @@ document.addEventListener('click', async (e) => {
   if (a.evidence) a.jump = a.evidence
   if (a.theme) a.page = 'intel'
   if (a.page || a.jump) {
-    saveViewState()
-    const targetDoc = a.jump ? state.docs.find((d) => d.id === +a.jump) : null
+    const targetDoc = a.jump ? state?.docs?.find((d) => d.id === +a.jump) : null
     if (a.jump && !targetDoc) {
       toast('未找到该记录，可能已被清理或尚未加载', 'error')
       return
     }
-    page = a.jump ? (targetDoc?.cluster ? 'intel' : 'docs') : a.page
-    document.querySelectorAll('nav button').forEach((v) => {
-      const active = v.dataset.page === page
-      v.classList.toggle('active', active)
-      if (active && isMobile()) v.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' })
+    const targetPage = a.jump ? (targetDoc?.cluster ? 'intel' : 'docs') : a.page
+    await navigate(targetPage, {
+      jump: a.jump ? +a.jump : null,
+      theme: a.theme,
+      filter: a.filter,
+      resetDomain: !!a.resetDomain,
     })
-    $('#heading').textContent = {
-      docs: '海外农机法规追踪',
-      intel: '海外农机行业情报',
-      explore: '来源发现',
-      feeds: '信息源管理',
-      log: '运行记录',
-      settings: '系统设置',
-    }[page]
-    $('#desk').hidden = !desk()
-    $('#other').hidden = desk()
-    if (page === 'settings') {
-      settingsDirty = false
-      settingsMode = state.settings?.mode || ''
-    }
-    if (desk()) {
-      if (a.resetDomain) viewState[page].domain = ''
-      controls(!a.jump && a.filter === undefined && !a.theme)
-    } else {
-      renderDomainBar()
-    }
-    if (a.theme) {
-      viewState[page].domain = ''
-      $('#query').value = a.theme
-      $('#source').value = ''
-      $('#scope').value = ''
-      syncClearBtn()
-      syncQuickChips()
-      renderDomainBar()
-      renderActiveFilters()
-    }
-    if (a.filter !== undefined) {
-      $('#scope').value = a.filter
-      $('#query').value = $('#source').value = ''
-      handleScopeAutoSort()
-      syncClearBtn()
-      syncQuickChips()
-      syncSortFlip()
-      renderDomainBar()
-      renderActiveFilters()
-    }
-    renderSummary()
-    if (a.jump) {
-      viewState[page].domain = ''
-      if (intelPage()) $('#scope').value = 'all'
-      syncQuickChips()
-      syncSortFlip()
-      renderDomainBar()
-      renderActiveFilters()
-      renderSummary()
-      await choose(+a.jump)
-      if (isMobile()) {
-        setMobileDetail(true, true)
-      } else {
-        $('#list .active')?.scrollIntoView({ block: 'nearest' })
-        $('#detail').scrollIntoView({ block: 'nearest' })
-      }
-    } else if (desk()) {
-      setMobileDetail(false, false)
-      const savedId = viewState[page].selected
-      const docs = visible()
-      const targetId = docs.some((d) => d.id === savedId) ? savedId : docs[0]?.id
-      const sameShown = targetId && doc?.id === targetId
-      selected = targetId
-      viewState[page].selected = targetId
-      saveViewState()
-      list()
-      if (!isMobile()) {
-        if (targetId) await choose(targetId, !!sameShown)
-        else {
-          doc = null
-          $('#detail').innerHTML = '<div class="empty-state"><p>暂无匹配记录</p></div>'
-        }
-      }
-      $('#list').scrollTop = viewState[page].scroll || 0
-    } else {
-      setMobileDetail(false, false)
-      other(true)
-    }
     return
   }
   if (a.id) {
@@ -2245,7 +2629,8 @@ document.addEventListener('click', async (e) => {
     }
     return
   }
-  if (b.id === 'scan' || a.scan) {
+  if (b.id === 'scan' || b.id === 'scan-inline' || a.scan) {
+    closeUserMenu()
     const target = a.scan || 'all'
     await act({ type: 'scan', source: target })
     schedulePoll()
@@ -2411,10 +2796,67 @@ document.addEventListener('click', async (e) => {
     toast('复核记录已保存', 'ok')
   }
 })
-document.addEventListener('change', (e) => {
-  if (e.target.id === 'version') choose(+e.target.value, true)
+document.addEventListener('change', async (e) => {
+  if (e.target.id === 'version') {
+    choose(+e.target.value, true)
+    return
+  }
+  if (e.target.id === 'dl-source-select') {
+    uiState.deadlineSource = e.target.value
+    renderHomeOrDeadlines()
+    return
+  }
+  if (e.target.dataset?.adminRoleUid) {
+    await api('admin/users', { id: +e.target.dataset.adminRoleUid, focusRole: e.target.value })
+    await loadAdminUsers(true)
+    toast('已更新成员岗位方向', 'ok')
+  }
+})
+document.addEventListener('submit', async (e) => {
+  if (e.target.id === 'invite-rotate-form') {
+    e.preventDefault()
+    const input = $('#new-invite-code')
+    const code = input?.value.trim() || ''
+    if (code.length < 8) return toast('新邀请码长度需至少 8 位', 'error')
+    await api('admin/registration', { newInviteCode: code })
+    if (input) input.value = ''
+    await loadAdminUsers(true)
+    other(true)
+    toast('团队注册邀请码已更新', 'ok')
+    return
+  }
+  if (e.target.id === 'profile-form') {
+    e.preventDefault()
+    const realName = $('#prof-realname')?.value.trim() || ''
+    const department = $('#prof-dept')?.value.trim() || ''
+    const domains = [...document.querySelectorAll('input[name="prof-domain"]:checked')].map((i) => i.value)
+    const sources = [...document.querySelectorAll('input[name="prof-source"]:checked')].map((i) => i.value)
+    const pickedRole = document.querySelector('input[name="prof-role"]:checked')
+    const payload = { realName, department, domains, sources, onboardingDone: true }
+    if (pickedRole && !pickedRole.disabled) payload.focusRole = pickedRole.value
+    const updated = await api('profile', payload)
+    currentUser = updated
+    await refresh(true)
+    other(true)
+    toast('个人偏好设置已保存', 'ok')
+    return
+  }
+  if (e.target.id === 'password-form') {
+    e.preventDefault()
+    const currentPassword = $('#pw-current')?.value || ''
+    const newPassword = $('#pw-new')?.value || ''
+    const confirmPassword = $('#pw-confirm')?.value || ''
+    if (newPassword.length < 8) return toast('新密码长度需至少 8 位', 'error')
+    if (newPassword !== confirmPassword) return toast('两次输入的新密码不一致', 'error')
+    await api('auth/password', { currentPassword, newPassword })
+    if ($('#pw-current')) $('#pw-current').value = ''
+    if ($('#pw-new')) $('#pw-new').value = ''
+    if ($('#pw-confirm')) $('#pw-confirm').value = ''
+    toast('登录密码已更新', 'ok')
+  }
 })
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeUserMenu()
   if (!desk() || e.ctrlKey || e.metaKey || e.altKey) return
   const tag = document.activeElement?.tagName
   const editing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)
@@ -2456,7 +2898,89 @@ document.addEventListener('keydown', (e) => {
     }
   }
 })
+function showAuthView(meta) {
+  clearTimeout(pollTimer)
+  clearInterval(clockTimer)
+  currentUser = null
+  isAdmin = false
+  state = null
+  workspace = null
+  stateTag = null
+  workspaceTag = null
+  adminUsersData = null
+  doc = null
+  selected = undefined
+  attachment = null
+  reviewDirty = false
+  reviewDraft = null
+  settingsDirty = false
+  settingsMode = ''
+  fetchedModels = []
+  modelsNote = ''
+  probeState = null
+  pendingHistoryOpts = null
+  otherFingerprint = ''
+  historyCtrl.reset()
+  for (const sel of ['#home-view', '#other', '#detail', '#list', '#patrol-bar']) {
+    if ($(sel)) $(sel).innerHTML = ''
+  }
+  if ($('#query')) $('#query').value = ''
+  if ($('#boot-loading')) $('#boot-loading').hidden = true
+  $('#app-shell').hidden = true
+  $('#auth-shell').hidden = false
+  renderAuthShell($('#auth-shell'), {
+    roles: meta?.roles || [],
+    registrationOpen: meta?.registrationOpen !== false,
+    api,
+    onSuccess: async (user, isNewUser = false) => {
+      currentUser = user
+      isAdmin = user.systemRole === 'admin'
+      page = 'home'
+      uiState.homeTab = 'unread'
+      $('#auth-shell').hidden = true
+      $('#app-shell').hidden = false
+      syncHeaderUser()
+      syncPageVisibility()
+      await refresh(true)
+      schedulePoll()
+      toast(isNewUser ? `欢迎加入，${user.realName}！可先用 10 秒选定你的关注法规` : `欢迎回来，${user.realName}`, 'ok')
+    },
+  })
+}
+function handleAuthExpired(showToast = true, forceLogout = false) {
+  api('auth/me', null, { allowUnauthorized: true })
+    .then((meta) => {
+      authMeta = meta
+      if (forceLogout || !meta.authenticated) {
+        showAuthView(meta)
+        if (showToast) toast('登录状态已失效，请重新登录', 'info')
+      }
+    })
+    .catch(() => {
+      if (forceLogout) showAuthView(authMeta || { roles: [], registrationOpen: true })
+    })
+}
+async function bootstrap() {
+  try {
+    authMeta = await api('auth/me', null, { allowUnauthorized: true })
+  } catch {
+    if ($('#boot-loading')) $('#boot-loading').innerHTML = '<p>无法连接到 T-Argus 服务，请刷新重试。</p>'
+    return
+  }
+  if ($('#boot-loading')) $('#boot-loading').hidden = true
+  if (!authMeta.authenticated || !authMeta.user) {
+    showAuthView(authMeta)
+    return
+  }
+  currentUser = authMeta.user
+  isAdmin = currentUser.systemRole === 'admin'
+  page = 'home'
+  $('#auth-shell').hidden = true
+  $('#app-shell').hidden = false
+  syncHeaderUser()
+  syncPageVisibility()
+  await refresh(true)
+  schedulePoll()
+}
 window.addEventListener('unhandledrejection', (e) => toast(e.reason?.message || '请求失败', 'error'))
-$('nav button').classList.add('active')
-await refresh()
-schedulePoll()
+await bootstrap()

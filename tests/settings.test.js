@@ -407,6 +407,8 @@ test('HTTP /api/settings 完整闭环：鉴权、CSRF、保存/拉取/测试/重
       PORT: String(port),
       DATA_DIR: dir,
       ARGUS_PASSWORD: pw,
+      ARGUS_PASSWORD_FILE: '',
+      HTTPS_HOST: '',
       AI_RELAY_DIR: '',
       AI_API_KEY: '',
       AI_MODEL: '',
@@ -426,11 +428,16 @@ test('HTTP /api/settings 完整闭环：鉴权、CSRF、保存/拉取/测试/重
 
   const base = 'http://127.0.0.1:' + port + '/api/'
   const headers = {
-    Authorization: 'Basic ' + Buffer.from('argus:' + pw).toString('base64'),
+    Authorization: 'Basic ' + Buffer.from('argus:' + pw + '1').toString('base64'),
     'Content-Type': 'application/json',
     'X-Argus': '1',
   }
   const secret = 'sk-http-top-secret-998877'
+
+  const oldCredentials = await fetch(base + 'health', {
+    headers: { Authorization: 'Basic ' + Buffer.from('argus:' + pw).toString('base64') },
+  })
+  assert.equal(oldCredentials.status, 401)
 
   // Unauthenticated / CSRF blocked
   assert.equal((await fetch(base + 'settings', { method: 'POST', body: '{}' })).status, 401)

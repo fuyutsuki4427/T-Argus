@@ -4,103 +4,152 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="theme-color" content="#10283e" />
-    <title>T-Argus · 海外农机法规与行业情报</title>
+    <title>T-Argus · 海外农机法规合规工作台</title>
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <header>
-      <div class="header-top">
-        <div class="brand">
-          <svg
-            viewBox="0 0 44 44"
-            width="34"
-            height="34"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.6"
-            aria-hidden="true"
-          >
-            <path d="M3 22Q22 -4 41 22Q22 48 3 22Z" />
-            <circle cx="22" cy="22" r="8" />
-            <path d="M22 22 38 6M11 8a18 18 0 0 1 15-3M33 36a18 18 0 0 1-15 3" stroke="#6ce5bd" />
-          </svg>
-          <span class="brand-text">
-            <span class="brand-name">T-Argus</span>
-            <span class="brand-tagline">A Hundred Eyes. An Unending Watch.</span>
-          </span>
-        </div>
-        <div class="health" id="health"></div>
-      </div>
-      <nav aria-label="主导航">
-        <button data-page="docs">法规追踪</button>
-        <button data-page="intel">行业情报</button>
-        <button data-page="explore">来源发现</button>
-        <button data-page="feeds">信息源</button>
-        <button data-page="log">运行记录</button>
-        <button data-page="settings">系统设置</button>
-      </nav>
-    </header>
-    <main>
-      <div class="intro">
-        <div>
-          <small class="eyebrow">AGRI-MACHINERY REGULATION &amp; INTELLIGENCE · TRACTORS · HARVESTERS · IMPLEMENTS</small>
-          <h1 id="heading">海外农机法规追踪</h1>
-        </div>
-        <div class="intro-actions">
-          <button id="scan" class="primary">↻　立即巡检</button>
-        </div>
-      </div>
-      <section id="patrol-bar" aria-live="polite" hidden></section>
-      <div id="summary"></div>
-      <section id="domain-bar" class="domain-bar" aria-label="装备类型切换" hidden></section>
-      <section id="desk">
-        <aside>
-          <div class="filters">
-            <div class="search-box">
-              <input
-                id="query"
-                type="search"
-                placeholder="搜索法规编号、标题、装备或关联编号（按 / 快捷搜索）"
-                aria-label="搜索法规"
-              />
-              <button type="button" id="clear-query" class="clear-btn" aria-label="清空搜索" hidden>×</button>
-            </div>
-            <div class="pair">
-              <select id="source" aria-label="来源">
-                <option value="">全部来源</option>
-              </select>
-              <select id="scope" aria-label="筛选">
-                <option value="">全部记录</option>
-                <option value="todo">待复核更新</option>
-                <option value="delta">有历史版本</option>
-                <option value="reviewed">已复核</option>
-              </select>
-            </div>
-            <div class="sort-row">
-              <label for="sort" class="sort-label">排序</label>
-              <select id="sort" aria-label="排序方式"></select>
-              <button
-                type="button"
-                id="sort-flip"
-                class="sort-flip"
-                title="切换发布日期升序或降序"
-                aria-label="切换发布日期升降序"
-                hidden
-              >
-                ↓
+    <div id="boot-loading" class="boot-loading" aria-live="polite">
+      <div class="boot-spinner"></div>
+      <span>正在连接 T-Argus…</span>
+    </div>
+
+    <div id="auth-shell" hidden></div>
+
+    <div id="app-shell" hidden>
+      <header>
+        <div class="header-top">
+          <button type="button" class="brand brand-btn" data-page="home" aria-label="返回我的动态">
+            <svg
+              viewBox="0 0 44 44"
+              width="32"
+              height="32"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.6"
+              aria-hidden="true"
+            >
+              <path d="M3 22Q22 -4 41 22Q22 48 3 22Z" />
+              <circle cx="22" cy="22" r="8" />
+              <path d="M22 22 38 6M11 8a18 18 0 0 1 15-3M33 36a18 18 0 0 1-15 3" stroke="#6ce5bd" />
+            </svg>
+            <span class="brand-text">
+              <span class="brand-name">T-Argus</span>
+              <span class="brand-tagline">A Hundred Eyes. An Unending Watch.</span>
+            </span>
+          </button>
+
+          <div class="header-right">
+            <span id="role-pill" class="header-role-pill" title="当前工作台方向">合规认证</span>
+            <div class="user-menu-wrap">
+              <button type="button" id="user-menu-btn" class="user-menu-btn" aria-haspopup="menu" aria-expanded="false">
+                <span id="user-avatar" class="user-avatar">A</span>
+                <span id="user-display-name" class="user-display-name">用户</span>
+                <span class="user-caret" aria-hidden="true">▾</span>
               </button>
+              <div id="user-dropdown" class="user-dropdown" role="menu" hidden>
+                <div class="dropdown-profile">
+                  <strong id="dd-realname">—</strong>
+                  <span id="dd-meta">—</span>
+                </div>
+                <button type="button" role="menuitem" data-page="profile">个人关注与账号设置</button>
+                <div id="admin-menu-section" hidden>
+                  <div class="dropdown-divider"></div>
+                  <div class="dropdown-label">管理员后台</div>
+                  <button type="button" role="menuitem" data-page="users">注册成员与邀请码</button>
+                  <button type="button" role="menuitem" data-page="feeds">信息源管理</button>
+                  <button type="button" role="menuitem" data-page="explore">来源发现</button>
+                  <button type="button" role="menuitem" data-page="log">运行记录</button>
+                  <button type="button" role="menuitem" data-page="settings">AI 系统设置</button>
+                  <button type="button" role="menuitem" id="scan" class="dropdown-scan">↻ 立即全量巡检</button>
+                </div>
+                <div class="dropdown-divider"></div>
+                <button type="button" role="menuitem" id="btn-logout" class="danger-item">退出登录</button>
+              </div>
             </div>
-            <div id="quick-chips" class="quick-chips" role="group" aria-label="快捷筛选"></div>
-            <div id="active-filters" class="active-filters" hidden></div>
           </div>
-          <div id="list"></div>
-        </aside>
-        <article id="detail"><p>正在读取档案…</p></article>
-      </section>
-      <section id="other" hidden></section>
-      <footer>仅供工程筛查，适用性与生效要求请复核正式文件。　<span id="model"></span></footer>
-    </main>
+        </div>
+        <nav aria-label="主导航">
+          <button type="button" data-page="home">
+            我的动态 <span id="nav-unread-badge" class="nav-badge" hidden></span>
+          </button>
+          <button type="button" data-page="deadlines">
+            合规节点 <span id="nav-urgent-badge" class="nav-badge is-red" hidden></span>
+          </button>
+          <button type="button" data-page="docs">法规库</button>
+          <button type="button" data-page="intel">行业情报</button>
+        </nav>
+        <div class="health" id="health" hidden></div>
+      </header>
+
+      <main>
+        <section id="home-view" hidden></section>
+
+        <div class="intro" id="page-intro" hidden>
+          <div>
+            <small class="eyebrow" id="page-eyebrow">AGRI-MACHINERY REGULATION &amp; INTELLIGENCE</small>
+            <h1 id="heading">法规库</h1>
+          </div>
+          <div class="intro-actions" id="intro-actions">
+            <button type="button" id="scan-inline" class="primary" hidden>↻　立即巡检</button>
+          </div>
+        </div>
+
+        <section id="patrol-bar" aria-live="polite" hidden></section>
+        <div id="summary" hidden></div>
+        <section id="domain-bar" class="domain-bar" aria-label="装备类型切换" hidden></section>
+
+        <section id="desk" hidden>
+          <aside>
+            <div class="filters">
+              <div class="search-box">
+                <input
+                  id="query"
+                  type="search"
+                  placeholder="搜索法规编号、标题、装备或关联编号（按 / 快捷搜索）"
+                  aria-label="搜索法规"
+                />
+                <button type="button" id="clear-query" class="clear-btn" aria-label="清空搜索" hidden>×</button>
+              </div>
+              <div class="pair">
+                <select id="source" aria-label="来源">
+                  <option value="">全部来源</option>
+                </select>
+                <select id="scope" aria-label="筛选">
+                  <option value="">全部记录</option>
+                  <option value="watched">我追踪的法规</option>
+                  <option value="todo">待复核更新</option>
+                  <option value="delta">有历史版本</option>
+                  <option value="reviewed">已复核</option>
+                </select>
+              </div>
+              <div class="sort-row">
+                <label for="sort" class="sort-label">排序</label>
+                <select id="sort" aria-label="排序方式"></select>
+                <button
+                  type="button"
+                  id="sort-flip"
+                  class="sort-flip"
+                  title="切换发布日期升序或降序"
+                  aria-label="切换发布日期升降序"
+                  hidden
+                >
+                  ↓
+                </button>
+              </div>
+              <div id="quick-chips" class="quick-chips" role="group" aria-label="快捷筛选"></div>
+              <div id="active-filters" class="active-filters" hidden></div>
+            </div>
+            <div id="list"></div>
+          </aside>
+          <article id="detail"><p>正在读取档案…</p></article>
+        </section>
+
+        <section id="other" hidden></section>
+        <footer>仅供合规与工程筛查参考，适用性与生效要求请复核正式官方文件。　<span id="model"></span></footer>
+      </main>
+    </div>
+
     <div id="toast" role="status" aria-live="polite" hidden></div>
   </body>
 </html>

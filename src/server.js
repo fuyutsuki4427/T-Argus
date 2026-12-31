@@ -14,6 +14,16 @@ import { password } from './password.js'
 import { configuredModel, relayHeartbeat, relayOnline } from './relay.js'
 import { loadAiConfig, publicAiSettings, resetAiSettings, saveAiSettings } from './settings.js'
 import { titleHash } from './translate.js'
+import {
+  USER_ROLES, authenticateBasic, changeOwnPassword, clearSessionCookieHeader, createSession, ensureAuthBootstrap,
+  getAuthPolicy, listAdminUsers, loginUser, publicUser, registerUser, resolveSession, revokeSession,
+  saveRegistrationSettings, sessionCookieHeader, updateAdminUser,
+} from './auth.js'
+import {
+  addWatch, buildWorkspace, canonicalSubject, getRegulationHistory, getVersionDiff, isDocWatched,
+  markInboxRead, matchingWatches, regulationFamilyCount, removeWatch, saveUserReview, updateUserProfile,
+  userReviewMap, userWatchList,
+} from './workspace.js'
 
 const host = process.env.HOST || '127.0.0.1',
   port = Number(process.env.PORT || 4317)
@@ -40,38 +50,59 @@ function rateLimited(client, invalid) {
 }
 const assets = new Map(
   [
-    ['/', 'index.html'],
-    ['/app.js', 'app.js'],
-    ['/style.css', 'style.css'],
-  ].map(([url, path], i) => [
+    ['/', 'index.html', 'text/html'],
+    ['/app.js', 'app.js', 'text/javascript'],
+    ['/auth-ui.js', 'auth-ui.js', 'text/javascript'],
+    ['/home-ui.js', 'home-ui.js', 'text/javascript'],
+    ['/history-ui.js', 'history-ui.js', 'text/javascript'],
+    ['/admin-ui.js', 'admin-ui.js', 'text/javascript'],
+    ['/style.css', 'style.css', 'text/css'],
+  ].map(([url, path, type]) => [
     url,
     {
       data: readFileSync(new URL('../web/' + path, import.meta.url)),
-      type: ['text/html', 'text/javascript', 'text/css'][i],
+      type,
     },
   ]),
 )
 const store = openStore(process.env.DATA_DIR || 'data')
 const { all, one, exec } = store
+ensureAuthBootstrap(store, password)
 const runner = createRunner(store)
 const started = Date.now()
 let testingAi = false
 
-function state() {
+const publicPosts = new Set(['/api/auth/login', '/api/auth/register', '/api/auth/logout'])
+const adminPosts = new Set([
+  '/api/settings', '/api/settings/reset', '/api/settings/models', '/api/settings/test',
+  '/api/admin/users', '/api/admin/registration',
+])
+const userPosts = new Set([
+  '/api/action', '/api/auth/password', '/api/watchlist', '/api/watchlist/remove', '/api/inbox/read', '/api/profile',
+])
+const loginLimited = '登录尝试过多，请稍后重试'
+const adminOnly = '仅管理员可执行此操作'
+
+function state(user) {
+  const isAdmin = user.system_role === 'admin'
+  const watches = userWatchList(store, user.id)
+  const reviews = userReviewMap(store, user.id)
   const tMap = store.titleMap()
   const withTitle = (row) => ({ ...row, titleZh: tMap.get(titleHash(row.title)) || '' })
   const patrol = runner.patrolStatus()
-  for (const record of [patrol.active, patrol.last]) {
-    if (Array.isArray(record?.findings)) record.findings = record.findings.map(withTitle)
-  }
-  return {
-    explore: discovery(store),
+  const feeds = all('SELECT * FROM feed')
+    .filter((feed) => Object.hasOwn(sources, feed.source))
+    .map(({ note, ...feed }) => {
+      const { scan, ...source } = sources[feed.source]
+      return { ...feed, ...source, domains: sourceDomains(feed.source), ...(isAdmin ? { note } : {}) }
+    })
+  const shared = {
+    user: publicUser(user),
+    isAdmin,
     equipmentDomains: EQUIPMENT_DOMAINS,
     sortModes: { docs: REG_SORT_MODES, intel: INTEL_SORT_MODES },
-    feeds: all('SELECT * FROM feed')
-      .filter((f) => Object.hasOwn(sources, f.source))
-      .map((f) => ({ ...f, ...sources[f.source], domains: sourceDomains(f.source) })),
-    docs: all(`SELECT id,source,ref,title,kind,date,captured,ext,prev,event,reviewed,bases,pending,version.domains,
+    feeds,
+    docs: all(`SELECT id,source,doc,ref,title,kind,date,captured,ext,prev,event,bases,pending,version.domains,
       i.score,i.category,i.cluster,i.tags,t.status AS trackingStatus,t.checked,
       CASE WHEN t.dates IS NOT NULL AND NOT EXISTS(SELECT 1 FROM version newer
         WHERE newer.source=version.source AND newer.doc=version.doc AND newer.id>version.id)
@@ -82,7 +113,16 @@ function state() {
       FROM version LEFT JOIN intel i ON i.vid=version.id LEFT JOIN tracking t ON t.vid=version.id
       ORDER BY id DESC`).map(
       ({ dates, domains, ...row }) => {
-        const d = { ...withTitle(row), domains: parseDomains(domains), ...inferDocDate(row) }
+        const review = reviews.get(row.id)
+        const d = {
+          ...withTitle(row),
+          domains: parseDomains(domains),
+          ...inferDocDate(row),
+          subjectKey: canonicalSubject(row),
+          watched: isDocWatched(row, watches),
+          reviewed: review?.reviewed ?? 0,
+          memo: review?.memo ?? '',
+        }
         if (!dates) return d
         const clock = timing(JSON.parse(dates))
         return {
@@ -94,14 +134,40 @@ function state() {
         }
       },
     ).sort((a, b) => compareDocs(a, b, 'date_desc')),
+    busy: runner.busy,
+    interval: runner.interval,
+    translation: runner.translationStatus(tMap),
+  }
+  if (!isAdmin) {
+    const { schedule, active, last } = patrol
+    const summarize = (record) => record && ({
+      status: record.status, startedAt: record.startedAt, endedAt: record.endedAt,
+      total: record.total, completed: record.completed,
+    })
+    return {
+      ...shared,
+      patrol: {
+        active: summarize(active),
+        last: summarize(last),
+        schedule: {
+          enabledCount: schedule.enabledCount,
+          nextRunAt: schedule.nextRunAt,
+          lastCompletedAt: schedule.lastCompletedAt,
+        },
+      },
+    }
+  }
+  for (const record of [patrol.active, patrol.last]) {
+    if (Array.isArray(record?.findings)) record.findings = record.findings.map(withTitle)
+  }
+  return {
+    ...shared,
+    explore: discovery(store),
     runs: all('SELECT * FROM run ORDER BY id DESC LIMIT 100'),
     jobs: all(
       'SELECT job.*,ref FROM job JOIN version ON version.id=job.vid ORDER BY job.id DESC LIMIT 100',
     ),
-    busy: runner.busy,
-    interval: runner.interval,
     patrol,
-    translation: runner.translationStatus(tMap),
     ai: stats(store),
     settings: publicAiSettings(store, relayHeartbeat()),
     webhook: !!process.env.WEBHOOK_URL,
@@ -126,23 +192,48 @@ async function handle(req, res) {
   const external = httpsHost && (req.headers.host === httpsHost || req.headers.host === httpsHost + ':443')
   const proxied = httpsHost && req.socket.remoteAddress === process.env.HTTPS_PROXY_IP && req.headers['x-argus-client']
   if (external ? !proxied : proxied || !hosts.has(req.headers.host)) return send(403, '访问入口不符')
-  if (password) {
-    const actual = hash(req.headers.authorization || '')
-    const expected = hash('Basic ' + Buffer.from('argus:' + password).toString('base64'))
-    const valid = timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
-    if (external && rateLimited(req.headers['x-argus-client'], !valid && !!req.headers.authorization))
-      return send(429, '登录尝试过多，请稍后重试')
-    if (!valid) {
-      res.setHeader('WWW-Authenticate', 'Basic realm="T-Argus", charset="UTF-8"')
-      return send(401, '需要登录')
-    }
+  const { pathname: url, searchParams } = new URL(req.url, 'http://localhost')
+  const client = proxied ? req.headers['x-argus-client'] : req.socket.remoteAddress
+  const isLoopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+  const localDevBypass = !password && !external && isLoopback
+  const secure = Boolean(external || req.socket.encrypted)
+  const tooManyFailures = () => rateLimited(client, false)
+  function result(data, status = 200) {
+    if (data.ok === false) return send(data.status, data.error)
+    return send(status, data)
   }
-  const url = req.url
-  if (req.method === 'GET') {
-    if (url === '/api/health') {
-      const ok = !!one('SELECT 1 FROM feed LIMIT 1')
-      return send(ok ? 200 : 503, { ok })
+  async function readBody() {
+    if (
+      req.headers['x-argus'] !== '1' ||
+      req.headers['content-type'] !== 'application/json' ||
+      (external
+        ? req.headers.origin !== 'https://' + httpsHost
+        : req.headers.origin &&
+          !['http://' + req.headers.host, 'https://' + req.headers.host].includes(req.headers.origin))
+    ) {
+      send(403, '请求来源不符')
+      return
     }
+    const chunks = []
+    let length = 0
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      length += chunk.length
+      if (length > 16384) {
+        req.resume()
+        send(413, '请求过长')
+        return
+      }
+      chunks.push(chunk)
+    }
+    try {
+      const body = length ? JSON.parse(Buffer.concat(chunks, length).toString('utf8')) : {}
+      if (body && typeof body === 'object' && !Array.isArray(body)) return body
+    } catch {
+      // Malformed JSON has the same response as a JSON value that is not an object.
+    }
+    send(400, '格式错误')
+  }
+  if (req.method === 'GET') {
     if (url === '/favicon.ico') {
       res.writeHead(204)
       return res.end()
@@ -152,34 +243,103 @@ async function handle(req, res) {
       res.writeHead(200, { 'Content-Type': type + ';charset=utf-8' })
       return res.end(data)
     }
-    if (url === '/api/state') {
-      const tag =
-        '"' +
-        started +
-        '-' +
-        new Date().toISOString().slice(0, 10) +
-        '-' +
-        one('SELECT total_changes() n').n +
-        '-' +
-        String(relayOnline(store)) +
-        '-' +
-        String(relayHeartbeat()) +
-        '-' +
-        runner.version +
-        '"'
+  }
+  if (req.method === 'POST' && publicPosts.has(url)) {
+    const body = await readBody()
+    if (!body) return
+    if (url === '/api/auth/logout') {
+      revokeSession(store, req)
+      res.setHeader('Set-Cookie', clearSessionCookieHeader(secure))
+      return send(200, { ok: true })
+    }
+    if (tooManyFailures()) return send(429, loginLimited)
+    const registering = url === '/api/auth/register'
+    const auth = registering ? await registerUser(store, password, body) : await loginUser(store, body)
+    if (!auth.ok) {
+      if (!registering || auth.error === '注册邀请码不正确') {
+        if (rateLimited(client, true)) return send(429, loginLimited)
+      }
+      return result(auth)
+    }
+    failures.delete(client)
+    const { token } = createSession(store, auth.user.id, req.headers['user-agent'] || '')
+    res.setHeader('Set-Cookie', sessionCookieHeader(token, secure))
+    return send(registering ? 201 : 200, {
+      ok: true,
+      user: publicUser(one('SELECT * FROM user WHERE id=?', auth.user.id)),
+    })
+  }
+
+  let user = resolveSession(store, req)
+  let limited = false
+  if (!user && req.headers.authorization) {
+    limited = Boolean(external && tooManyFailures())
+    if (!limited) {
+      user = await authenticateBasic(store, req.headers.authorization)
+      if (user) failures.delete(client)
+      else if (external) limited = rateLimited(client, true)
+    }
+  }
+  if (!user && localDevBypass) user = one("SELECT * FROM user WHERE username='argus' AND active=1")
+  if (req.method === 'GET' && url === '/api/auth/me') {
+    const { registrationOpen, hasCustomInviteCode } = getAuthPolicy(store, password)
+    return send(200, {
+      authenticated: Boolean(user), user: user ? publicUser(user) : null, roles: USER_ROLES,
+      registrationOpen, hasCustomInviteCode, localDevBypass,
+    })
+  }
+  if (!user && req.method === 'GET' && url === '/api/health' && isLoopback && !external && password && req.headers.authorization) {
+    const expected = hash('Basic ' + Buffer.from('argus:' + password + '1').toString('base64'))
+    const actual = hash(req.headers.authorization)
+    if (timingSafeEqual(Buffer.from(actual), Buffer.from(expected))) {
+      const ok = !!one('SELECT 1 FROM feed LIMIT 1')
+      return send(ok ? 200 : 503, { ok })
+    }
+  }
+  if (!user) return limited ? send(429, loginLimited) : send(401, '需要登录')
+
+  const isAdmin = user.system_role === 'admin'
+  if (req.method === 'GET') {
+    if (url === '/api/health') {
+      const ok = !!one('SELECT 1 FROM feed LIMIT 1')
+      return send(ok ? 200 : 503, { ok })
+    }
+    if (url === '/api/state' || url === '/api/workspace') {
+      const parts = [started, new Date().toISOString().slice(0, 10), one('SELECT total_changes() n').n,
+        user.id, user.system_role, runner.version]
+      if (url === '/api/state' && isAdmin) parts.push(String(relayOnline(store)), String(relayHeartbeat()))
+      const tag = '"' + parts.join('-') + '"'
       res.setHeader('ETag', tag)
       if (req.headers['if-none-match'] === tag) {
         res.writeHead(304)
         return res.end()
       }
-      return send(200, state())
+      return send(200, url === '/api/workspace' ? buildWorkspace(store, user, runner) : state(user))
+    }
+    if (url === '/api/history') return result(getRegulationHistory(store, user.id, Object.fromEntries(searchParams)))
+    if (url === '/api/diff') return result(getVersionDiff(store, Object.fromEntries(searchParams)))
+    if (url === '/api/admin/users') {
+      if (!isAdmin) return send(403, adminOnly)
+      return send(200, { users: listAdminUsers(store), ...getAuthPolicy(store, password), roles: USER_ROLES })
     }
     const match = url.match(/^\/api\/(version|raw|evidence|evidence-raw)\/(\d+)$/)
     if (match) {
       const id = Number(match[2])
+      if (!Number.isSafeInteger(id) || id < 1) return send(404, '无此路径')
       if (match[1] === 'version') {
         const doc = store.detail(id)
-        return send(doc ? 200 : 404, doc || '无此版本')
+        if (!doc) return send(404, '无此版本')
+        const review = one('SELECT reviewed,memo FROM user_review WHERE user_id=? AND vid=?', user.id, id)
+        const matched = matchingWatches(doc, userWatchList(store, user.id))
+        return send(200, {
+          ...doc,
+          reviewed: review?.reviewed ?? 0,
+          memo: review?.memo ?? '',
+          subjectKey: canonicalSubject(doc),
+          watched: matched.length > 0,
+          matchedWatches: matched,
+          historyCount: regulationFamilyCount(store, doc),
+        })
       }
       if (match[1] === 'evidence') {
         const file = one('SELECT * FROM evidence WHERE id=?', id)
@@ -197,32 +357,20 @@ async function handle(req, res) {
       return res.end(row.bytes)
     }
   }
-  if (
-    req.method === 'POST' &&
-    ['/api/action', '/api/settings', '/api/settings/reset', '/api/settings/models', '/api/settings/test'].includes(
-      url,
-    )
-  ) {
-    if (
-      req.headers['x-argus'] !== '1' ||
-      req.headers['content-type'] !== 'application/json' ||
-      (external
-        ? req.headers.origin !== 'https://' + httpsHost
-        : req.headers.origin &&
-          !['http://' + req.headers.host, 'https://' + req.headers.host].includes(req.headers.origin))
-    )
-      return send(403, '请求来源不符')
-    let raw = ''
-    for await (const chunk of req) {
-      raw += chunk
-      if (raw.length > 8000) return send(413, '请求过长')
-    }
-    let body
-    try {
-      body = raw ? JSON.parse(raw) : {}
-    } catch {
-      return send(400, '格式错误')
-    }
+  if (req.method === 'POST' && (userPosts.has(url) || adminPosts.has(url))) {
+    if (!isAdmin && adminPosts.has(url)) return send(403, adminOnly)
+    const body = await readBody()
+    if (!body) return
+    user = one('SELECT * FROM user WHERE id=? AND active=1', user.id)
+    if (!user) return send(401, '需要登录')
+    if (url === '/api/watchlist') return result(addWatch(store, user.id, body))
+    if (url === '/api/watchlist/remove') return result(removeWatch(store, user.id, body))
+    if (url === '/api/inbox/read') return result(markInboxRead(store, user.id, body))
+    if (url === '/api/profile') return result(updateUserProfile(store, user, body))
+    if (url === '/api/auth/password')
+      return result(await changeOwnPassword(store, user.id, body.currentPassword, body.newPassword))
+    if (url === '/api/admin/users') return result(updateAdminUser(store, user, body.id, body))
+    if (url === '/api/admin/registration') return result(saveRegistrationSettings(store, password, body))
     if (url === '/api/settings') {
       try {
         saveAiSettings(store, body)
@@ -265,6 +413,7 @@ async function handle(req, res) {
     }
     const action = body
     const { type, source, id, memo, enabled } = action || {}
+    if (type !== 'review' && !isAdmin) return send(403, adminOnly)
     if (type === 'translate-titles') {
       if (!configuredModel(store)) return send(400, '请先在系统设置中配置可用 AI 模型')
       if (relayOnline(store) === false) return send(503, '本机 Magpie 中继当前离线，请确认在线后再试')
@@ -300,7 +449,7 @@ async function handle(req, res) {
           return send(e.statusCode || 502, sanitizeError(e.message || '标题翻译失败', loadAiConfig(store).apiKey))
         }
       } else if (type === 'review' && typeof memo === 'string' && typeof enabled === 'boolean') {
-        exec('UPDATE version SET reviewed=?,memo=? WHERE id=?', Number(enabled), memo.slice(0, 1500), id)
+        saveUserReview(store, user.id, id, enabled, memo)
       } else if (type === 'track') {
         const task = runner.track(id, true)
         if (!task) return send(400, '没有可自动跟踪的官方文件')

@@ -76,6 +76,7 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
       PORT: String(port),
       DATA_DIR: dir,
       ARGUS_PASSWORD: pw,
+      ARGUS_PASSWORD_FILE: '',
       HTTPS_HOST: 'app.example.org',
       HTTPS_PROXY_IP: '127.0.0.1',
       AI_API_KEY: '',
@@ -92,7 +93,7 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   await once(server.stdout, 'data', { signal: AbortSignal.timeout(8000) })
   const url = 'http://127.0.0.1:' + port + '/api/'
   const headers = {
-    Authorization: 'Basic ' + Buffer.from('argus:' + pw).toString('base64'),
+    Authorization: 'Basic ' + Buffer.from('argus:' + pw + '1').toString('base64'),
     'Content-Type': 'application/json',
     'X-Argus': '1',
   }
@@ -117,6 +118,11 @@ test('隔离服务验证认证、跨站保护、人工复核、原始快照与�
   assert.equal(await external({ ...client, Origin: 'https://app.example.org' }), 200)
   assert.equal((await fetch(url + 'state')).status, 401)
   assert.equal((await fetch(url + 'health')).status, 401)
+  const oldCredentials = await fetch(url + 'health', {
+    headers: { Authorization: 'Basic ' + Buffer.from('argus:' + pw).toString('base64') },
+  })
+  assert.equal(oldCredentials.status, 401)
+  assert.equal(oldCredentials.headers.has('www-authenticate'), false)
   assert.deepEqual(await (await fetch(url + 'health', { headers })).json(), { ok: true })
   assert.equal((await fetch(url + 'evidence-raw/1')).status, 401)
   const first = await fetch(url + 'state', { headers })

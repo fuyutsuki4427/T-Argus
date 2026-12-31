@@ -9,6 +9,8 @@ import { trackingSchema, registerTracking, backfill, regulationInfo } from './tr
 import { configuredModel } from './relay.js'
 import { loadAiConfig } from './settings.js'
 import { classifyEquipment, parseDomains } from './equipment.js'
+import { authSchema } from './auth.js'
+import { workspaceSchema } from './workspace.js'
 
 export const now = () => new Date().toISOString()
 export const normalizeTitle = (title) => String(title || '').replace(/\s+/g, ' ').trim()
@@ -39,6 +41,7 @@ export function openStore(dir) {
   db.exec(`
     PRAGMA journal_mode=WAL;
     PRAGMA busy_timeout=5000;
+    PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS feed(
       source TEXT PRIMARY KEY,enabled INTEGER DEFAULT 1, success TEXT, due INTEGER DEFAULT 0,
       failures INTEGER DEFAULT 0, status TEXT DEFAULT '等待采集', note TEXT DEFAULT '');
@@ -81,6 +84,8 @@ export function openStore(dir) {
   `)
   db.exec(schema)
   db.exec(trackingSchema)
+  db.exec(authSchema)
+  db.exec(workspaceSchema)
   const all = (sql, ...args) => db.prepare(sql).all(...args)
   const one = (sql, ...args) => db.prepare(sql).get(...args)
   const exec = (sql, ...args) => db.prepare(sql).run(...args)
